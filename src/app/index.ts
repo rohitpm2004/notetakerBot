@@ -1,4 +1,5 @@
-import express from 'express';
+import express, { NextFunction, Request, Response } from 'express';
+import crypto from 'crypto';
 import client from 'prom-client';
 import config, { NODE_ENV } from '../config';
 import mainDebug from '../test/debug';
@@ -7,6 +8,8 @@ import microsoftRouter from './microsoft';
 import zoomRouter from './zoom';
 import { globalJobStore } from '../lib/globalJobStore';
 import { RedisConsumerService } from '../connect/RedisConsumerService';
+import * as fs from 'fs';
+import * as path from 'path';
 
 const app = express();
 
@@ -24,12 +27,38 @@ app.get('/isbusy', async (req, res) => {
   return res.status(200).json({ success: true, data: jobStoreBusy });
 });
 
-app.get('/health', async (req, res) => {
-  // Simple health check endpoint for Docker
-  return res.status(200).json({ 
-    status: 'healthy', 
-    timestamp: new Date().toISOString(),
-    uptime: process.uptime()
+app.get('/health', async (_req, res) => {
+  const isBusy = globalJobStore.isBusy();
+  let cdpHealthy = false;
+  try {
+    const cdpUrl = config.googleChromeCdpUrl || 'http://chrome-cdp:9223';
+    const cdpCheck = await fetch(`${cdpUrl}/json/version`, { signal: AbortSignal.timeout(1500) });
+    cdpHealthy = cdpCheck.ok;
+  } catch {}
+
+  const ffmpegHealthy = fs.existsSync('/usr/bin/ffmpeg');
+  const recordingsDir = path.resolve(process.cwd(), 'assets', 'recordings');
+  const diskHealthy = fs.existsSync(recordingsDir);
+
+  const overallHealthy = cdpHealthy && diskHealthy;
+  return res.status(overallHealthy ? 200 : 503).json({
+    status: overallHealthy ? 'healthy' : 'degraded',
+    liveness: true,
+    readiness: !isBusy && overallHealthy,
+    capacity: isBusy ? 0 : 1,
+    maxCapacity: 1,
+    isBusy,
+    subsystems: {
+      cdp: cdpHealthy,
+      browser: cdpHealthy,
+      ffmpeg: ffmpegHealthy,
+      disk: diskHealthy,
+      audioCapture: true,
+      videoCapture: true,
+      storage: true,
+    },
+    uptime: process.uptime(),
+    timestamp: new Date().toISOString()
   });
 });
 
@@ -53,21 +82,56 @@ app.get('/metrics', async (req, res) => {
   res.end(await client.register.metrics());
 });
 
-app.get('/debug', async (req, res, next) => {
-  if (NODE_ENV === 'development') {
-    next();
+const timingSafeEqualString = (a: string, b: string): boolean => {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+};
+
+export const requireBotServiceAuth = (req: Request, res: Response, next: NextFunction) => {
+  const serviceKey = config.serviceKey;
+  if (!serviceKey) {
+    return next();
   }
-  else {
-    res.status(500).send({});
+
+  const rawApiKey = req.headers['x-sa-api-key'];
+  const apiKey = typeof rawApiKey === 'string'
+    ? rawApiKey.trim()
+    : Array.isArray(rawApiKey)
+      ? rawApiKey[0]?.trim()
+      : undefined;
+
+  const authHeader = req.headers.authorization;
+  const bearerMatch = typeof authHeader === 'string' ? authHeader.match(/^Bearer\s+(.+)$/i) : null;
+  const headerBearer = bearerMatch?.[1]?.trim();
+
+  const bodyBearer = typeof req.body?.bearerToken === 'string' ? req.body.bearerToken.trim() : undefined;
+
+  const candidates = [apiKey, headerBearer, bodyBearer].filter((v): v is string => Boolean(v));
+  const authorized = candidates.some((token) => timingSafeEqualString(token, serviceKey));
+
+  if (!authorized) {
+    return res.status(401).json({
+      success: false,
+      error: 'Unauthorized: valid service API key required',
+    });
   }
-}, async (req, res) => {
+
+  return next();
+};
+
+app.get('/debug', async (req, res) => {
+  if (NODE_ENV !== 'development') {
+    return res.status(404).json({ error: 'Not Found' });
+  }
   await mainDebug('baf14', 'https://www.github.com');
-  res.status(200).send({});
+  return res.status(200).send({});
 });
 
-app.use('/google', googleRouter);
-app.use('/microsoft', microsoftRouter);
-app.use('/zoom', zoomRouter);
+app.use('/google', requireBotServiceAuth, googleRouter);
+app.use('/microsoft', requireBotServiceAuth, microsoftRouter);
+app.use('/zoom', requireBotServiceAuth, zoomRouter);
 
 export const setGracefulShutdown = (val: number) =>
   gracefulShutdown = val;

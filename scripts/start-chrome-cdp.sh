@@ -12,14 +12,31 @@ export CHROME_URL="${CHROME_URL:-about:blank}"
 CHROME_WINDOW_SIZE_FOR_CHROME="${CHROME_WINDOW_SIZE/x/,}"
 XVFB_SCREEN_SIZE="${CHROME_WINDOW_SIZE/,/x}"
 
-mkdir -p "$CHROME_USER_DATA_DIR" /tmp/.X11-unix
-
-if command -v pulseaudio >/dev/null 2>&1; then
-  pulseaudio --start --exit-idle-time=-1 || true
-fi
+mkdir -p "$CHROME_USER_DATA_DIR" /tmp/.X11-unix /run/user/1001
+rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 || true
 
 Xvfb "$DISPLAY" -screen 0 "${XVFB_SCREEN_SIZE}x24" -ac +extension RANDR >/tmp/xvfb.log 2>&1 &
 xvfb_pid="$!"
+
+# Wait for Xvfb to be ready
+for i in $(seq 1 10); do
+  if [ -e "/tmp/.X11-unix/X${DISPLAY#*:}" ]; then
+    break
+  fi
+  sleep 0.2
+done
+
+if command -v pulseaudio >/dev/null 2>&1; then
+  pulseaudio -D --exit-idle-time=-1 --disallow-exit --log-target=stderr 2>/dev/null || true
+  sleep 0.5
+  export PULSE_SERVER=unix:/run/user/1001/pulse/native
+  pactl unload-module module-suspend-on-idle 2>/dev/null || true
+  pactl load-module module-null-sink sink_name=virtual_output sink_properties=device.description="Virtual_Output" 2>/dev/null || true
+  pactl load-module module-virtual-source source_name=virtual_source master=virtual_output.monitor 2>/dev/null || true
+  pactl load-module module-native-protocol-tcp auth-anonymous=1 port=4713 2>/dev/null || true
+  pactl set-default-sink virtual_output 2>/dev/null || true
+  pactl set-default-source virtual_source 2>/dev/null || true
+fi
 
 cat >/tmp/chrome-cdp-nginx.conf <<EOF
 pid /tmp/nginx.pid;
@@ -80,13 +97,20 @@ google-chrome-stable \
   --window-position=0,0 \
   --force-device-scale-factor=1 \
   --auto-accept-this-tab-capture \
+  --enable-usermedia-screen-capturing \
+  --allow-http-screen-capture \
+  --auto-select-desktop-capture-source="Entire screen" \
   --autoplay-policy=no-user-gesture-required \
+  --use-fake-ui-for-media-stream \
   --no-first-run \
   --no-default-browser-check \
   --disable-dev-shm-usage \
   --disable-background-timer-throttling \
   --disable-backgrounding-occluded-windows \
   --disable-renderer-backgrounding \
+  --alsa-output-device=pulse \
+  --audio-output-channels=2 \
+  --enable-features=PulseaudioLoopbackForScreenShare,MediaRecorder \
   --no-sandbox \
   "$CHROME_URL" &
 chrome_pid="$!"

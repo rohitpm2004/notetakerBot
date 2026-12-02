@@ -5,3 +5,11 @@ dist
 .git
 .gitignore
 .vscode
+.env
+.chrome
+google_auth.json
+google_auth.json.bak
+google_account.json
+assets/recordings
+assets/screenshots
+debug-videos

@@ -18,8 +18,6 @@ import { getTimeString } from '../lib/datetime';
 import { notifyRecordingCompleted, RecordingCompletedPayload } from '../services/notificationService';
 import { writeWebmDurationMetadata } from '../lib/webmDuration';
 
-console.log(' ----- PWD OR CWD ----- ', process.cwd());
-
 const tempFolder = path.join(process.cwd(), 'dist', '_tempvideo');
 const execFileAsync = promisify(execFile);
 
@@ -50,6 +48,7 @@ export interface IUploader {
   uploadRecordingToRemoteStorage(options?: { forceUpload?: boolean }): Promise<boolean>;
   saveDataToTempFile(data: Buffer): Promise<boolean>;
   setRecordingDuration(durationSeconds: number): void;
+  getPulseAudioPath?(): string;
 }
 
 // Save to disk and upload in one session
@@ -339,6 +338,11 @@ class DiskUploader implements IUploader {
     });
   }
 
+  public getPulseAudioPath(): string {
+    const folderPath = DiskUploader.getFolderPath(this._userId);
+    return path.join(folderPath, `${this._tempFileId}_pulse.opus`);
+  }
+
   private static getFolderPath(userId: string) {
     const folderPath = path.join(tempFolder, userId);
     return folderPath;
@@ -368,7 +372,7 @@ class DiskUploader implements IUploader {
       const buffer = Buffer.alloc(currentChunkSize);
 
       const fd = await fs.promises.open(filePath, 'r');
-      await fd.read(buffer, 0, currentChunkSize, offset);
+      await fd.read(new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength), 0, currentChunkSize, offset);
       await fd.close();
 
       this._logger.info(`Uploading part ${partNumber} (bytes ${offset}-${offset + currentChunkSize - 1})`);
@@ -476,7 +480,7 @@ class DiskUploader implements IUploader {
     const file = await fs.promises.open(filePath, 'r');
     try {
       const buffer = Buffer.alloc(12);
-      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+      const { bytesRead } = await file.read(new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength), 0, buffer.length, 0);
       return bytesRead >= 12 && buffer.toString('ascii', 4, 8) === 'ftyp';
     } finally {
       await file.close();
@@ -572,6 +576,39 @@ class DiskUploader implements IUploader {
 
       const filePath = DiskUploader.getFilePath(this._userId, this._tempFileId, this.fileExtension);
       await this.ensureRequestedContainer(filePath);
+
+      // Remux clean PulseAudio audio into WebM video if captured
+      const pulseAudioPath = this.getPulseAudioPath();
+      if (fs.existsSync(pulseAudioPath) && fs.statSync(pulseAudioPath).size > 1000) {
+        this._logger.info('[AUDIO-MUX] Found clean PulseAudio recording, remuxing into video...', {
+          filePath,
+          pulseAudioPath,
+          pulseSize: fs.statSync(pulseAudioPath).size,
+        });
+        const muxedPath = `${filePath}.muxed.webm`;
+        try {
+          await execFileAsync('ffmpeg', [
+            '-y',
+            '-i', filePath,
+            '-i', pulseAudioPath,
+            '-c:v', 'copy',
+            '-c:a', 'libopus',
+            '-b:a', '128k',
+            '-map', '0:v:0',
+            '-map', '1:a:0',
+            '-shortest',
+            muxedPath,
+          ], { maxBuffer: 10 * 1024 * 1024 });
+
+          if (fs.existsSync(muxedPath) && fs.statSync(muxedPath).size > 1000) {
+            await fs.promises.rename(muxedPath, filePath);
+            this._logger.info('[AUDIO-MUX] Successfully replaced synthetic audio with clean PulseAudio meeting speech in recording.', { filePath });
+          }
+        } catch (muxErr) {
+          this._logger.warn('[AUDIO-MUX] Remuxing failed, preserving original recording:', { error: muxErr });
+          try { if (fs.existsSync(muxedPath)) await fs.promises.unlink(muxedPath); } catch {}
+        }
+      }
 
       if (!this.recordingDuration && this.firstChunkReceivedAt) {
         const elapsedSeconds = Math.round((Date.now() - this.firstChunkReceivedAt) / 1000);
@@ -760,6 +797,91 @@ class DiskUploader implements IUploader {
     return metadata;
   }
 
+  private async uploadRecordingToLocalBackend(): Promise<boolean> {
+    try {
+      const filePath = DiskUploader.getFilePath(this._userId, this._tempFileId, this.fileExtension);
+      const destDir = path.resolve(process.cwd(), 'assets', 'recordings');
+      if (!fs.existsSync(destDir)) {
+        fs.mkdirSync(destDir, { recursive: true });
+      }
+      const destFile = path.join(destDir, `${this._botId || this._tempFileId}${this.fileExtension}`);
+      fs.copyFileSync(filePath, destFile);
+      this._logger.info(`[LOCAL-STORAGE] Saved recording locally to ${destFile}`);
+
+      let uploadFile = destFile;
+      if (fs.existsSync('/usr/bin/ffmpeg')) {
+        const audioFile = path.join(destDir, `${this._botId || this._tempFileId}_audio.mp3`);
+        const pulseAudioPath = this.getPulseAudioPath();
+        const audioSource = (fs.existsSync(pulseAudioPath) && fs.statSync(pulseAudioPath).size > 1000)
+          ? pulseAudioPath
+          : destFile;
+        try {
+          this._logger.info(`[LOCAL-STORAGE] Extracting clean meeting audio from ${audioSource} to ${audioFile}...`);
+          await execFileAsync('/usr/bin/ffmpeg', ['-nostdin', '-y', '-i', audioSource, '-vn', '-acodec', 'libmp3lame', '-ar', '16000', '-ac', '1', '-b:a', '48k', audioFile]);
+          if (fs.existsSync(audioFile) && fs.statSync(audioFile).size > 1000) {
+            uploadFile = audioFile;
+            this._logger.info(`[LOCAL-STORAGE] Audio extraction succeeded (${(fs.statSync(audioFile).size / 1024).toFixed(1)} KB)`);
+
+            // Audio Quality Monitoring Service
+            try {
+              const { stdout, stderr } = await execFileAsync('/usr/bin/ffmpeg', [
+                '-nostdin', '-y',
+                '-i', audioFile,
+                '-af', 'volumedetect',
+                '-f', 'null', '-',
+              ], { maxBuffer: 5 * 1024 * 1024 });
+              const detectLog = stdout + '\n' + stderr;
+              const meanMatch = detectLog.match(/mean_volume:\s*([-\d.]+)\s*dB/);
+              const maxMatch = detectLog.match(/max_volume:\s*([-\d.]+)\s*dB/);
+              const meanVol = meanMatch ? parseFloat(meanMatch[1]) : null;
+              const maxVol = maxMatch ? parseFloat(maxMatch[1]) : null;
+              const isSilent = meanVol !== null && meanVol <= -85;
+              this._logger.info('[AUDIO-QUALITY-CHECK] Signal metrics:', {
+                audioFile,
+                meanVolumeDb: meanVol,
+                maxVolumeDb: maxVol,
+                status: isSilent ? 'SILENCE_WARNING' : 'HEALTHY_SPEECH',
+              });
+              if (isSilent) {
+                this._logger.warn('[AUDIO-QUALITY-CHECK] WARNING: Meeting audio is near silence. Participant speech may not have been detected.');
+              }
+            } catch (volErr) {
+              this._logger.warn('[AUDIO-QUALITY-CHECK] Volume detection non-fatal error:', volErr);
+            }
+          }
+        } catch (ffErr) {
+          this._logger.warn('[LOCAL-STORAGE] Container ffmpeg conversion skipped, sending original:', ffErr as any);
+        }
+      }
+
+      // Try delivering directly to the local or configured control-plane Express backend
+      const FormData = require('form-data');
+      const axios = require('axios');
+      const form = new FormData();
+      form.append('audio', fs.createReadStream(uploadFile));
+      const controlPlaneBaseUrl = (
+        process.env.CONTROL_PLANE_PUBLIC_URL ||
+        (config.authBaseUrlV2 ? config.authBaseUrlV2.replace(/\/v2\/?$/, '') : '') ||
+        'http://host.docker.internal:5000'
+      ).replace(/\/+$/, '');
+      const targetUrl = `${controlPlaneBaseUrl}/api/meetings/${this._botId || this._tempFileId}/audio`;
+      this._logger.info(`[LOCAL-STORAGE] Posting recording to host backend at ${targetUrl}...`);
+      await axios.post(targetUrl, form, {
+        headers: {
+          ...form.getHeaders(),
+          ...(config.serviceKey ? { 'x-sa-api-key': config.serviceKey } : {}),
+        },
+        timeout: 60000,
+      });
+      this._logger.info('[LOCAL-STORAGE] Successfully posted recording to host backend for transcription & MoM!');
+      this.lastUploadedBlobUrl = destFile;
+      return true;
+    } catch (localErr) {
+      this._logger.error('[LOCAL-STORAGE] Host backend delivery failed:', localErr as any);
+      return false;
+    }
+  }
+
   public async uploadRecordingToRemoteStorage(options?: { forceUpload?: boolean }) {
     try {
       if (typeof options?.forceUpload === 'boolean') {
@@ -783,10 +905,17 @@ class DiskUploader implements IUploader {
       if (config.uploaderType === 'screenapp') {
         uploadResult = await this.uploadRecordingToScreenApp();
       } else if (config.uploaderType === 's3') {
-        // Route to selected object storage provider (S3 or Azure) based on configuration
-        uploadResult = await this.uploadRecordingToObjectStorage();
+        try {
+          // Route to selected object storage provider (S3 or Azure) based on configuration
+          uploadResult = await this.uploadRecordingToObjectStorage();
+        } catch (s3Error) {
+          this._logger.warn('Remote S3 upload failed; delivering to local backend directly...', s3Error);
+          uploadResult = await this.uploadRecordingToLocalBackend();
+        }
+      } else if (config.uploaderType === 'local') {
+        uploadResult = await this.uploadRecordingToLocalBackend();
       } else {
-        throw new Error(`Unsupported UPLOADER_TYPE configuration: ${config.uploaderType}`);
+        uploadResult = await this.uploadRecordingToLocalBackend();
       }
 
       // Delete temp file after the upload is finished

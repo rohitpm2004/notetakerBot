@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import path from 'node:path';
 import { JoinParams } from './AbstractMeetBot';
 import { BotStatus, WaitPromise } from '../types';
 import config from '../config';
@@ -19,6 +21,13 @@ import { getGoogleMeetDisplayName } from '../util/googleMeetDisplayName';
 export class GoogleMeetBot extends MeetBotBase {
   private _logger: Logger;
   private _correlationId: string;
+  public static activeBots: Map<string, GoogleMeetBot> = new Map();
+  private currentWaitingPromise: WaitPromise | null = null;
+  public botId?: string;
+  private capturedCaptions: string[] = [];
+  private consoleErrors: string[] = [];
+  private latestDiagnostics: Record<string, unknown> | undefined;
+
   constructor(logger: Logger, correlationId: string) {
     super();
     this.slightlySecretId = v4();
@@ -26,7 +35,181 @@ export class GoogleMeetBot extends MeetBotBase {
     this._correlationId = correlationId;
   }
 
-  async join({ url, name, bearerToken, teamId, timezone, userId, eventId, botId, uploader }: JoinParams): Promise<void> {
+  private sanitizeDiagnosticText(raw: string): string {
+    return (raw || '')
+      .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/gi, 'Bearer [REDACTED_TOKEN]')
+      .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED_JWT]')
+      .replace(
+        /([?&;\s"']?(?:token|access_token|refresh_token|id_token|cookie|set-cookie|authorization|secret|password|api_key|apikey|sid|ssid|hsid|apisid|sapisid)\s*[:=]\s*)("[^"]*"|'[^']*'|[^&\s;"']+)/gi,
+        '$1[REDACTED]'
+      )
+      .replace(/"(password|token|secret|cookie|authorization|apiKey|sid)"\s*:\s*"[^"]*"/gi, '"$1":"[REDACTED]"')
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]')
+      .trim()
+      .slice(0, 300);
+  }
+
+  private detectSecurityChallenge(pageUrl: string, pageText: string): boolean {
+    const normalizedUrl = (pageUrl || '').toLowerCase();
+    const normalizedText = (pageText || '').toLowerCase().replace(/\u2019/g, "'");
+    return (
+      normalizedUrl.includes('accounts.google.com/v3/signin/challenge') ||
+      normalizedUrl.includes('accounts.google.com/signin/v2/challenge') ||
+      normalizedUrl.includes('/sorry/') ||
+      normalizedText.includes("verify it's you") ||
+      normalizedText.includes("confirm you're human") ||
+      normalizedText.includes('recaptcha') ||
+      normalizedText.includes('captcha')
+    );
+  }
+
+  private isGuestAccessRejectedText(pageText: string): boolean {
+    const text = pageText || '';
+    return (
+      text.includes("You can't join this video call") ||
+      text.includes('Your meeting is safe') ||
+      text.includes('No one can join a meeting unless invited') ||
+      text.includes('Return to home screen')
+    );
+  }
+
+  private async checkPulseAudioReady(): Promise<boolean> {
+    const pulseEnv = { ...process.env };
+    if (config.googleChromeCdpUrl) {
+      try {
+        const cdpHost = new URL(config.googleChromeCdpUrl).hostname;
+        pulseEnv.PULSE_SERVER = `tcp:${cdpHost}:4713`;
+      } catch {}
+    }
+
+    return await new Promise<boolean>((resolve) => {
+      execFile('pactl', ['info'], { env: pulseEnv, timeout: 2000 }, (err) => {
+        resolve(!err);
+      });
+    });
+  }
+
+  private async collectSafeDiagnostics(userDataDir?: string): Promise<Record<string, unknown>> {
+    const chromeMode: 'cdp' | 'persistent' | 'ephemeral' =
+      userDataDir?.trim() || (!config.googleChromeCdpUrl && config.googleChromeUserDataDir?.trim())
+        ? 'persistent'
+        : config.googleChromeCdpUrl
+          ? 'cdp'
+          : 'ephemeral';
+
+    let browserVersion = 'unknown';
+    let userAgent = 'unknown';
+    let osPlatform: string = process.platform;
+    let cameraCount = 0;
+    let audioInputCount = 0;
+    let audioOutputCount = 0;
+
+    try {
+      if (this.page && !this.page.isClosed()) {
+        const ctxBrowser = this.page.context().browser();
+        if (ctxBrowser) {
+          browserVersion = ctxBrowser.version() || browserVersion;
+        }
+
+        const pageInfo = await this.page.evaluate(async () => {
+          const ua = navigator.userAgent || 'unknown';
+          const platform = navigator.platform || 'unknown';
+          let videoinput = 0;
+          let audioinput = 0;
+          let audiooutput = 0;
+          try {
+            if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === 'function') {
+              const devices = await navigator.mediaDevices.enumerateDevices();
+              for (const device of devices) {
+                if (device.kind === 'videoinput') videoinput += 1;
+                else if (device.kind === 'audioinput') audioinput += 1;
+                else if (device.kind === 'audiooutput') audiooutput += 1;
+              }
+            }
+          } catch {}
+          return { ua, platform, videoinput, audioinput, audiooutput };
+        }).catch(() => null);
+
+        if (pageInfo) {
+          userAgent = pageInfo.ua;
+          osPlatform = pageInfo.platform;
+          cameraCount = pageInfo.videoinput;
+          audioInputCount = pageInfo.audioinput;
+          audioOutputCount = pageInfo.audiooutput;
+          if (browserVersion === 'unknown') {
+            const match = userAgent.match(/Chrome\/([\d.]+)/);
+            if (match) {
+              browserVersion = match[1];
+            }
+          }
+        }
+      }
+    } catch {}
+
+    const pulseAudioReady = await this.checkPulseAudioReady().catch(() => false);
+
+    return {
+      browserVersion,
+      chromeMode,
+      userAgent,
+      osPlatform,
+      cameraCount,
+      audioInputCount,
+      audioOutputCount,
+      pulseAudioReady,
+      consoleErrors: [...this.consoleErrors],
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  private async ensureMediaDevicesDisabled(): Promise<void> {
+    if (!this.page || this.page.isClosed()) return;
+    try {
+      const camBtn = this.page
+        .locator('button[aria-label*="Turn off camera" i], [role="button"][aria-label*="Turn off camera" i]')
+        .first();
+      if (await camBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+        await camBtn.click({ force: true }).catch(() => {});
+        this._logger.info('Explicitly disabled camera before joining.');
+      }
+
+      const micBtn = this.page
+        .locator('button[aria-label*="Turn off microphone" i], [role="button"][aria-label*="Turn off microphone" i]')
+        .first();
+      if (await micBtn.isVisible({ timeout: 500 }).catch(() => false)) {
+        await micBtn.click({ force: true }).catch(() => {});
+        this._logger.info('Explicitly muted microphone before joining.');
+      }
+    } catch {}
+  }
+
+  public async stop(): Promise<boolean> {
+    this._logger.info(`Explicit stop requested for bot ${this.botId}`);
+    try {
+      if (this.page && !this.page.isClosed()) {
+        await this.page.evaluate(({ slightlySecretId }: { slightlySecretId: string }) => {
+          if (typeof (window as any).screenAppMeetEnd === 'function') {
+            (window as any).screenAppMeetEnd(slightlySecretId);
+          }
+        }, { slightlySecretId: this.slightlySecretId }).catch(() => {});
+      }
+      if (this.currentWaitingPromise) {
+        this.currentWaitingPromise.resolveEarly();
+      }
+      return true;
+    } catch (err) {
+      this._logger.error('Error stopping bot:', err);
+      return false;
+    }
+  }
+
+  async join({ url, name, bearerToken, teamId, timezone, userId, eventId, botId, uploader, identityMode, botIdentityId, storageState, userDataDir }: JoinParams): Promise<void> {
+    this.botId = botId;
+    this.consoleErrors = [];
+    this.latestDiagnostics = undefined;
+    if (botId) {
+      GoogleMeetBot.activeBots.set(botId, this);
+    }
     const _state: BotStatus[] = ['processing'];
 
     const handleUpload = async () => {
@@ -38,7 +221,7 @@ export class GoogleMeetBot extends MeetBotBase {
 
     try {
       const pushState = (st: BotStatus) => _state.push(st);
-      await this.joinMeeting({ url, name, bearerToken, teamId, timezone, userId, eventId, botId, uploader, pushState });
+      await this.joinMeeting({ url, name, bearerToken, teamId, timezone, userId, eventId, botId, uploader, identityMode, botIdentityId, storageState, userDataDir, pushState });
 
       // Finish the upload from the temp video
       const uploadResult = await handleUpload();
@@ -53,7 +236,21 @@ export class GoogleMeetBot extends MeetBotBase {
       if (!_state.includes('finished') && !_state.includes('failed'))
         _state.push('failed');
 
-      await patchBotStatus({ botId, eventId, provider: 'google', status: _state, token: bearerToken }, this._logger);
+      if (!this.latestDiagnostics) {
+        this.latestDiagnostics = await this.collectSafeDiagnostics(userDataDir).catch(() => undefined);
+      }
+
+      const errMessage = this.sanitizeDiagnosticText((error as any)?.message || String(error));
+      await patchBotStatus({
+        botId,
+        eventId,
+        provider: 'google',
+        status: _state,
+        token: bearerToken,
+        error: errMessage,
+        message: errMessage,
+        diagnostics: this.latestDiagnostics,
+      }, this._logger);
       
       if (error instanceof WaitingAtLobbyRetryError) {
         await handleWaitingAtLobbyError({ token: bearerToken, botId, eventId, provider: 'google', error }, this._logger);
@@ -72,7 +269,8 @@ export class GoogleMeetBot extends MeetBotBase {
         const browser = context?.browser();
         if (isExternalBrowserContext(context)) {
           await this.page?.close();
-          this._logger.info('External browser page closed in join finally');
+          await context?.close();
+          this._logger.info('External browser page and context closed in join finally');
         } else if (browser?.isConnected()) {
           await browser.close();
           this._logger.info('Browser closed in join finally');
@@ -82,20 +280,53 @@ export class GoogleMeetBot extends MeetBotBase {
         }
       } catch (cleanupErr) {
         this._logger.warn('Browser cleanup in join finally failed (non-fatal)', { error: cleanupErr });
+      } finally {
+        if (this.botId) {
+          GoogleMeetBot.activeBots.delete(this.botId);
+        }
       }
     }
   }
 
-  private async joinMeeting({ url, name, teamId, userId, eventId, botId, pushState, uploader }: JoinParams & { pushState(state: BotStatus): void }): Promise<void> {
-    this._logger.info('Launching browser...');
+  private async joinMeeting({ url, name, bearerToken, teamId, userId, eventId, botId, pushState, uploader, identityMode, botIdentityId, storageState, userDataDir }: JoinParams & { pushState(state: BotStatus): void }): Promise<void> {
+    this._logger.info(`Launching isolated browser context (identityMode=${identityMode || 'GUEST_BEST_EFFORT'}, botIdentityId=${botIdentityId || 'guest'})...`);
 
-    this.page = await createBrowserContext(url, this._correlationId, 'google');
+    this.page = await createBrowserContext(url, this._correlationId, 'google', {
+      identityMode,
+      storageState,
+      userDataDir,
+    });
+
+    this.page.on('console', (msg: any) => {
+      if (msg.type() === 'error') {
+        const sanitized = this.sanitizeDiagnosticText(msg.text());
+        if (sanitized && this.consoleErrors.length < 10) {
+          this.consoleErrors.push(sanitized);
+        }
+      }
+    });
+    this.page.on('pageerror', (err: Error) => {
+      const sanitized = this.sanitizeDiagnosticText(err?.message || String(err));
+      if (sanitized && this.consoleErrors.length < 10) {
+        this.consoleErrors.push(sanitized);
+      }
+    });
 
     this._logger.info('Navigating to Google Meet URL...');
     await this.page.goto(url, { waitUntil: 'domcontentloaded' });
 
-    const nameInputSelector = 'input[type="text"]';
-    const clickContinueWithoutDevicesIfPresent = async (timeout = 5000) => {
+    const nameInputSelector = 'input[placeholder*="name" i], input[aria-label*="name" i], input[type="text"]';
+    const clickPreJoinButtonsIfPresent = async (timeout = 5000) => {
+      // Handle "Continue as guest" button on modern Google Meet landing
+      try {
+        const continueAsGuestBtn = this.page.getByRole('button', { name: /Continue as guest/i }).first();
+        if (await continueAsGuestBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+          this._logger.info('Clicking "Continue as guest" button...');
+          await continueAsGuestBtn.click().catch(() => {});
+          await this.page.waitForTimeout(1500);
+        }
+      } catch (e) {}
+
       const continueWithoutDevicesButton = this.page
         .locator('button')
         .filter({ hasText: /Continue without microphone and camera|Ohne Mikrofon und Kamera fortfahren/i })
@@ -112,17 +343,20 @@ export class GoogleMeetBot extends MeetBotBase {
     };
 
     const waitForPreJoinReady = async () => {
-      await clickContinueWithoutDevicesIfPresent();
-      await this.page.locator(nameInputSelector).first().waitFor({ state: 'visible', timeout: 15000 });
+      await clickPreJoinButtonsIfPresent();
+      await Promise.race([
+        this.page.locator(nameInputSelector).first().waitFor({ state: 'visible', timeout: 8000 }),
+        this.page.getByRole('button', { name: /Join now|Ask to join|Join anyway/i }).first().waitFor({ state: 'visible', timeout: 8000 })
+      ]).catch(() => {});
     };
 
     try {
       await waitForPreJoinReady();
     } catch (dismissError) {
-      this._logger.info('Continue without microphone and camera button is probably missing!...');
+      this._logger.info('Pre-join dialogs handled or ready to join...');
     }
 
-    const verifyItIsOnGoogleMeetPage = async (): Promise<'SIGN_IN_PAGE' | 'GOOGLE_MEET_PAGE' | 'UNSUPPORTED_PAGE' | null> => {
+    const verifyItIsOnGoogleMeetPage = async (): Promise<'SECURITY_CHALLENGE' | 'GUEST_ACCESS_REJECTED' | 'SIGN_IN_PAGE' | 'GOOGLE_MEET_PAGE' | 'UNSUPPORTED_PAGE' | null> => {
       try {
         const detectSignInPage = async () => {
           let result = false;
@@ -138,7 +372,27 @@ export class GoogleMeetBot extends MeetBotBase {
           }
           return result;
         };
+
         const pageUrl = await this.page.url();
+        const pageText = await this.page.evaluate(() => document.body.innerText).catch(() => '');
+        this._logger.info(`[PAGE-DIAGNOSTIC] URL=${pageUrl} Text=${JSON.stringify(pageText.slice(0, 300))}`);
+        await this.page.screenshot({ path: '/usr/src/app/assets/screenshots/diagnostic_page.png' }).catch(() => {});
+
+        if (this.detectSecurityChallenge(pageUrl, pageText)) {
+          this._logger.error('Google presented a security/CAPTCHA challenge.', { userId, teamId, pageUrl });
+          return 'SECURITY_CHALLENGE';
+        }
+
+        if (this.isGuestAccessRejectedText(pageText)) {
+          this._logger.error('Google Meet blocked anonymous entry: "You can\'t join this video call"', { userId, teamId, pageUrl });
+          return 'GUEST_ACCESS_REJECTED';
+        }
+
+        if (pageUrl.includes('workspace.google.com')) {
+          this._logger.error('Google Meet redirected away to Google Workspace landing page', { userId, teamId, pageUrl });
+          return 'UNSUPPORTED_PAGE';
+        }
+
         if (!pageUrl.includes('meet.google.com')) {
           const signInPage = await detectSignInPage();
           return signInPage ? 'SIGN_IN_PAGE' : 'UNSUPPORTED_PAGE';
@@ -151,13 +405,33 @@ export class GoogleMeetBot extends MeetBotBase {
     };
 
     const googleMeetPageStatus = await verifyItIsOnGoogleMeetPage();
+    if (googleMeetPageStatus === 'SECURITY_CHALLENGE') {
+      this.latestDiagnostics = await this.collectSafeDiagnostics(userDataDir).catch(() => undefined);
+      throw new UnsupportedMeetingError(
+        'GOOGLE_SECURITY_CHALLENGE: Google presented a sign-in security or human verification challenge.',
+        'SIGN_IN_PAGE'
+      );
+    }
+
     if (googleMeetPageStatus === 'SIGN_IN_PAGE') {
-      this._logger.info('Exiting now as meeting requires sign in...', { googleMeetPageStatus, userId, teamId });
-      throw new UnsupportedMeetingError('Meeting requires sign in', googleMeetPageStatus);
+      this._logger.info('Exiting immediately: meeting requires authentication (not retrying guest loop)', { googleMeetPageStatus, identityMode, userId, teamId });
+      this.latestDiagnostics = await this.collectSafeDiagnostics(userDataDir).catch(() => undefined);
+      throw new UnsupportedMeetingError('Meeting requires Google sign-in: invite a dedicated assistant account or authorize the Workspace bot pool.', googleMeetPageStatus);
+    }
+
+    if (googleMeetPageStatus === 'GUEST_ACCESS_REJECTED') {
+      this._logger.error('Google Meet blocked guest entry: host restricted access or disabled knocking.', { googleMeetPageStatus, identityMode, userId, teamId });
+      this.latestDiagnostics = await this.collectSafeDiagnostics(userDataDir).catch(() => undefined);
+      throw new UnsupportedMeetingError(
+        'GUEST_ACCESS_REJECTED: Google Meet disabled anonymous guest entry ("You can\'t join this video call"). Organizer invitation or dedicated Workspace assistant authorization is required.',
+        'UNSUPPORTED_PAGE'
+      );
     }
 
     if (googleMeetPageStatus === 'UNSUPPORTED_PAGE') {
-      this._logger.info('Google Meet bot is on the unsupported page...', { googleMeetPageStatus, userId, teamId });
+      this._logger.error('Google Meet blocked guest entry: host restricted access or disabled knocking.', { googleMeetPageStatus, identityMode, userId, teamId });
+      this.latestDiagnostics = await this.collectSafeDiagnostics(userDataDir).catch(() => undefined);
+      throw new UnsupportedMeetingError('Google Meet disabled anonymous guest entry ("You can\'t join this video call"). Organizer invitation or dedicated Workspace assistant authorization is required.', googleMeetPageStatus);
     }
 
     const displayName = getGoogleMeetDisplayName(name);
@@ -191,31 +465,192 @@ export class GoogleMeetBot extends MeetBotBase {
           }
         }
 
-        this._logger.info('Waiting for the input field to be visible...', {
+        this._logger.info('Checking if name input or direct join button is ready...', {
           joinRequestAttempt,
           maxJoinRequestAttempts
         });
-        await retryActionWithWait(
-          'Waiting for the input field',
-          async () => await this.page.locator(nameInputSelector).first().waitFor({ state: 'visible', timeout: 10000 }),
-          this._logger,
-          3,
-          15000,
-          async () => {
-            await uploadDebugImage(await this.page.screenshot({ type: 'png', fullPage: true }), 'text-input-field-wait', userId, this._logger, botId);
-          }
-        );
 
-        this._logger.info('Filling the input field with the name...');
-        await this.page.locator(nameInputSelector).first().fill(displayName);
-        
+        // Click "Continue as guest" if present on Google Meet landing
+        try {
+          const continueAsGuestBtn = this.page.locator('button:has-text("Continue as guest"), [aria-label*="Continue as guest" i]').first();
+          if (await continueAsGuestBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+            this._logger.info('Clicking "Continue as guest" button before name check...');
+            await continueAsGuestBtn.click({ force: true }).catch(() => {});
+            await this.page.waitForTimeout(1000);
+          }
+        } catch {}
+
+        // Check if name input is required (for guest joins) or if we are already signed in and ready to join
+        let isNameInputNeeded = false;
+        try {
+          const nameInputLocator = this.page.locator(nameInputSelector).first();
+          for (let i = 0; i < 8; i++) {
+            if (await nameInputLocator.isVisible().catch(() => false)) {
+              isNameInputNeeded = true;
+              break;
+            }
+            const hasInputInDom = await this.page.evaluate(() => {
+              const inputs = Array.from(document.querySelectorAll('input[type="text"], input:not([type])'));
+              return inputs.some(i => !(i as any).disabled && (i as HTMLElement).offsetParent !== null);
+            }).catch(() => false);
+            if (hasInputInDom) {
+              isNameInputNeeded = true;
+              break;
+            }
+            await this.page.waitForTimeout(500);
+          }
+        } catch {}
+
+        // Dismiss any initial modal/alert dialogs ("Camera not found", "Mic not found", "Dismiss", "Got it", "Not now")
+        try {
+          const dismissBtns = this.page.locator('button:has-text("Dismiss"), button:has-text("Got it"), button:has-text("Not now"), button[aria-label="Close"], [aria-label*="close" i]');
+          const count = await dismissBtns.count();
+          for (let i = 0; i < count; i++) {
+            const btn = dismissBtns.nth(i);
+            if (await btn.isVisible({ timeout: 1000 }).catch(() => false)) {
+              await btn.click({ force: true }).catch(() => {});
+              this._logger.info('Dismissed pre-join modal dialog.');
+              await this.page.waitForTimeout(500);
+            }
+          }
+        } catch {}
+
+        // Mute mic and turn off camera preview before joining
+        await this.ensureMediaDevicesDisabled();
+
+        if (isNameInputNeeded) {
+          this._logger.info('Guest mode: Filling the input field with the name...', { displayName });
+
+          // Fill via DOM evaluation with synthetic events to ensure React / WebComponent state updates
+          const domFill = await this.page.evaluate((name: string) => {
+            const inputs = Array.from(document.querySelectorAll('input'));
+            const target = inputs.find(i => {
+              const label = (i.getAttribute('aria-label') || '').toLowerCase();
+              const ph = (i.getAttribute('placeholder') || '').toLowerCase();
+              const rect = i.getBoundingClientRect();
+              return (rect.width > 20 && rect.height > 10) && (label.includes('name') || ph.includes('name'));
+            }) || inputs.find(i => {
+              const rect = i.getBoundingClientRect();
+              return rect.width > 50 && rect.height > 20 && !i.disabled && i.type !== 'hidden';
+            });
+
+            if (target) {
+              target.focus();
+              target.value = name;
+              target.dispatchEvent(new Event('input', { bubbles: true }));
+              target.dispatchEvent(new Event('change', { bubbles: true }));
+              return { success: true, ariaLabel: target.getAttribute('aria-label'), value: target.value };
+            }
+            return { success: false };
+          }, displayName);
+          this._logger.info('DOM name fill result:', domFill);
+
+          // Also focus & type via Playwright to ensure character counters and key listeners fire
+          try {
+            const nameInput = this.page.locator('input[aria-label*="name" i], input[placeholder*="name" i], input[type="text"]').first();
+            if (await nameInput.isVisible({ timeout: 2000 }).catch(() => false)) {
+              await nameInput.click({ force: true }).catch(() => {});
+              await nameInput.fill(displayName).catch(() => {});
+            }
+          } catch {}
+
+          await this.page.waitForTimeout(1000);
+        } else {
+          this._logger.info('Authenticated session or direct pre-join: Name input not needed, proceeding directly to join button...', {
+            joinRequestAttempt,
+            maxJoinRequestAttempts
+          });
+        }
+
         await retryActionWithWait(
           'Clicking the "Ask to join" button',
           async () => {
-            // Using the Order of most probable detection
+            const pageState = await this.page.evaluate(() => ({
+              url: window.location.href,
+              body: document.body.innerText || '',
+            })).catch(() => ({ url: this.page.url(), body: '' }));
+
+            if (this.detectSecurityChallenge(pageState.url, pageState.body)) {
+              this._logger.error('Google presented a security/CAPTCHA challenge before join.');
+              throw new UnsupportedMeetingError(
+                'GOOGLE_SECURITY_CHALLENGE: Google presented a sign-in security or human verification challenge.',
+                'SIGN_IN_PAGE'
+              );
+            }
+
+            // Check if Google Meet blocked entry due to Host Controls (meeting locked)
+            if (this.isGuestAccessRejectedText(pageState.body)) {
+              this._logger.error('Google Meet denied anonymous guest entry ("You can\'t join this video call").');
+              throw new UnsupportedMeetingError(
+                'GUEST_ACCESS_REJECTED: Google Meet denied anonymous guest entry ("You can\'t join this video call"). Authenticate a dedicated bot Google account in Settings -> Dedicated Bot Identity Pool, or have the host invite/admit the assistant.',
+                'UNSUPPORTED_PAGE'
+              );
+            }
+
+            // Check if pre-join auto-admitted to lobby or meeting
+            const isInCallOrLobby = await this.page.evaluate(() => {
+              const body = document.body.innerText || '';
+              return body.includes('Asking to join') || 
+                     body.includes('You\'ll join the call') || 
+                     body.includes('Leave call') ||
+                     !!document.querySelector('button[aria-label="Leave call"]');
+            }).catch(() => false);
+
+            if (isInCallOrLobby) {
+              this._logger.info('Already transitioned to lobby or meeting pre-click.', {
+                joinRequestAttempt,
+                maxJoinRequestAttempts
+              });
+              return;
+            }
+
+            // Dismiss any pre-join alert dialogs (such as "Microphone not found" or "Camera not found", "Not now")
+            try {
+              const closeBtns = this.page.locator('button[aria-label="Close"], [aria-label*="close" i], button:has-text("Dismiss"), button:has-text("Not now")');
+              const count = await closeBtns.count();
+              for (let i = 0; i < count; i++) {
+                const btn = closeBtns.nth(i);
+                if (await btn.isVisible().catch(() => false)) {
+                  await btn.click({ force: true }).catch(() => {});
+                }
+              }
+            } catch {}
+
+            // Click "Continue as guest" if Meet rendered the guest landing button after domcontentloaded
+            try {
+              const guestBtn = this.page.locator('button:has-text("Continue as guest"), [aria-label*="Continue as guest" i]').first();
+              if (await guestBtn.isVisible({ timeout: 1000 }).catch(() => false)) {
+                this._logger.info('Clicking late-rendered "Continue as guest" button...');
+                await guestBtn.click({ force: true }).catch(() => {});
+                await this.page.waitForTimeout(1500);
+                // Fill guest name input that appears after "Continue as guest" so "Ask to join" / "Join now" becomes enabled
+                const guestNameEl = this.page.locator(nameInputSelector).first();
+                if (await guestNameEl.isVisible({ timeout: 2000 }).catch(() => false)) {
+                  await guestNameEl.fill(displayName).catch(() => {});
+                  await this.page.waitForTimeout(500);
+                  this._logger.info('Filled guest display name after "Continue as guest": ' + displayName);
+                }
+              }
+            } catch {}
+
+            // Re-assert camera and microphone remain disabled before clicking join
+            await this.ensureMediaDevicesDisabled();
+
+            // Using the Order of most probable detection ('Join now' prioritized for authenticated sessions)
+            const allButtons = await this.page.evaluate(() => {
+              return Array.from(document.querySelectorAll('button, [role="button"]')).map(b => ({
+                tag: b.tagName,
+                text: ((b as HTMLElement).innerText || b.textContent || '').trim().replace(/\n/g, ' '),
+                ariaLabel: b.getAttribute('aria-label'),
+                disabled: b.hasAttribute('disabled') || b.getAttribute('aria-disabled') === 'true' || (b as any).disabled,
+                visible: b.getBoundingClientRect().width > 0 && b.getBoundingClientRect().height > 0
+              })).filter(b => b.visible);
+            }).catch(() => []);
+            this._logger.info('[DEBUG-VISIBLE-BUTTONS] ' + JSON.stringify(allButtons));
+
             const possibleTexts = [
-              'Ask to join',
               'Join now',
+              'Ask to join',
               'Join anyway',
               'Teilnahme erbitten',
               'Jetzt teilnehmen',
@@ -224,47 +659,83 @@ export class GoogleMeetBot extends MeetBotBase {
 
             let buttonClicked = false;
 
+            // Strategy 1: Playwright getByRole button
             for (const text of possibleTexts) {
               try {
-                const clickedByDomText = await this.page.evaluate((buttonText) => {
-                  const buttons = Array.from(document.querySelectorAll('button'));
-                  const button = buttons.find((element) => {
-                    const rect = element.getBoundingClientRect();
-                    const visible = rect.width > 0 && rect.height > 0;
-                    return visible &&
-                      !element.disabled &&
-                      (element.innerText || '').toLowerCase().includes(buttonText.toLowerCase());
+                const btn = this.page.getByRole('button', { name: new RegExp(text, 'i') }).first();
+                if (await btn.isVisible({ timeout: 1500 }).catch(() => false)) {
+                  let isDisabled = await btn.isDisabled().catch(() => false);
+                  if (isDisabled) {
+                    this._logger.info(`Button "${text}" is disabled. Ensuring guest name is filled...`);
+                    const guestNameEl = this.page.locator(nameInputSelector).first();
+                    if (await guestNameEl.isVisible({ timeout: 1500 }).catch(() => false)) {
+                      await guestNameEl.fill(displayName).catch(() => {});
+                      await this.page.waitForTimeout(500);
+                    }
+                    isDisabled = await btn.isDisabled().catch(() => false);
+                    if (isDisabled) {
+                      continue;
+                    }
+                  }
+                  await btn.click({ force: true, timeout: 3000 });
+                  buttonClicked = true;
+                  this._logger.info(`Success clicked using Playwright getByRole "${text}" action...`, {
+                    joinRequestAttempt,
+                    maxJoinRequestAttempts
                   });
+                  break;
+                }
+              } catch (e) {}
+            }
 
-                  if (!button) {
-                    return false;
+            // Strategy 2: Search all button and role="button" elements in DOM
+            if (!buttonClicked) {
+              for (const text of possibleTexts) {
+                try {
+                  const clickedByDomText = await this.page.evaluate((buttonText: string) => {
+                    const elements = Array.from(document.querySelectorAll('button, [role="button"], div[role="button"], span'));
+                    const target = elements.find((element) => {
+                      const rect = element.getBoundingClientRect();
+                      const visible = rect.width > 0 && rect.height > 0;
+                      if (!visible) return false;
+                      const htmlElem = element as HTMLElement;
+                      const content = (htmlElem.innerText || htmlElem.textContent || '').trim().toLowerCase();
+                      const isMatch = content === buttonText.toLowerCase() || content.includes(buttonText.toLowerCase());
+                      if (!isMatch) return false;
+                      const isDisabled = htmlElem.hasAttribute('disabled') || 
+                                         htmlElem.getAttribute('aria-disabled') === 'true' ||
+                                         (htmlElem as any).disabled;
+                      return !isDisabled;
+                    });
+
+                    if (!target) return false;
+                    const clickTarget = (target.closest('button, [role="button"]') || target) as HTMLElement;
+                    clickTarget.click();
+                    return true;
+                  }, text);
+
+                  if (clickedByDomText) {
+                    buttonClicked = true;
+                    this._logger.info(`Success clicked using DOM evaluate "${text}" action...`, {
+                      joinRequestAttempt,
+                      maxJoinRequestAttempts
+                    });
+                    break;
                   }
 
-                  button.click();
-                  return true;
-                }, text);
-
-                if (clickedByDomText) {
-                  buttonClicked = true;
-                  this._logger.info(`Success clicked using "${text}" action...`, {
-                    joinRequestAttempt,
-                    maxJoinRequestAttempts
-                  });
-                  break;
+                  const button = this.page.locator('button, [role="button"]').filter({ hasText: new RegExp(text, 'i') }).first();
+                  if (await button.isVisible({ timeout: 2000 }).catch(() => false)) {
+                    await button.click({ force: true, timeout: 3000 });
+                    buttonClicked = true;
+                    this._logger.info(`Success clicked using locator filter "${text}" action...`, {
+                      joinRequestAttempt,
+                      maxJoinRequestAttempts
+                    });
+                    break;
+                  }
+                } catch(err) {
+                  this._logger.warn(`Unable to click using "${text}" action...`);
                 }
-
-                const button = this.page.locator('button', { hasText: new RegExp(text, 'i') }).first();
-                if (await button.isVisible({ timeout: 3000 }).catch(() => false) && await button.isEnabled({ timeout: 3000 }).catch(() => false)) {
-                  await button.click({ timeout: 5000 });
-                  buttonClicked = true;
-                  this._logger.info(`Success clicked using "${text}" action...`, {
-                    joinRequestAttempt,
-                    maxJoinRequestAttempts
-                  });
-                  break;
-                }
-              } catch(err) {
-                this._logger.warn(`Unable to click using "${text}" action...`);
               }
             }
 
@@ -281,24 +752,37 @@ export class GoogleMeetBot extends MeetBotBase {
           }
         );
 
-        await clickContinueWithoutDevicesIfPresent();
+        await clickPreJoinButtonsIfPresent();
 
         // Do this to ensure meeting bot has joined the meeting
-        const wanderingTime = config.joinWaitTime * 60 * 1000; // Give some time to admit the bot
+        const wanderingTime = config.guestAdmissionTimeoutSeconds * 1000;
 
         let waitTimeout: NodeJS.Timeout;
         let waitInterval: NodeJS.Timeout;
         let redirectedFromMeetUrl: string | undefined;
         let redirectedFromMeetBodyText: string | undefined;
         let lobbyRequestTimedOut = false;
+        let timedOutWaitingForAdmission = false;
+        let emittedWaitingForAdmission = false;
+        let terminalRejectionError: UnsupportedMeetingError | null = null;
+        let waitingSettled = false;
 
         const waitAtLobbyPromise = new Promise<boolean>((resolveWaiting) => {
-          waitTimeout = setTimeout(() => {
+          const finishWaiting = (admitted: boolean) => {
+            if (waitingSettled) return;
+            waitingSettled = true;
             clearInterval(waitInterval);
-            resolveWaiting(false);
+            clearTimeout(waitTimeout);
+            resolveWaiting(admitted);
+          };
+
+          waitTimeout = setTimeout(() => {
+            timedOutWaitingForAdmission = true;
+            finishWaiting(false);
           }, wanderingTime);
 
           waitInterval = setInterval(async () => {
+            if (waitingSettled) return;
             try {
               const currentUrl = this.page.url();
               if (!currentUrl.includes('meet.google.com')) {
@@ -313,8 +797,17 @@ export class GoogleMeetBot extends MeetBotBase {
                   maxJoinRequestAttempts
                 });
 
-                clearInterval(waitInterval);
-                clearTimeout(waitTimeout);
+                if (this.detectSecurityChallenge(currentUrl, redirectedFromMeetBodyText || '')) {
+                  terminalRejectionError = new UnsupportedMeetingError(
+                    'GOOGLE_SECURITY_CHALLENGE: Google redirected to a security/CAPTCHA verification challenge while waiting for admission.',
+                    'SIGN_IN_PAGE'
+                  );
+                } else if (this.isGuestAccessRejectedText(redirectedFromMeetBodyText || '')) {
+                  terminalRejectionError = new UnsupportedMeetingError(
+                    'GUEST_ACCESS_REJECTED: Google Meet blocked anonymous guest entry while waiting for admission.',
+                    'UNSUPPORTED_PAGE'
+                  );
+                }
 
                 try {
                   await uploadDebugImage(await this.page.screenshot({ type: 'png', fullPage: true }), 'google-meet-redirected-away', userId, this._logger, botId);
@@ -322,23 +815,31 @@ export class GoogleMeetBot extends MeetBotBase {
                   this._logger.warn('Unable to upload Google Meet redirect debug image...', { error: debugImageError });
                 }
 
-                resolveWaiting(false);
+                finishWaiting(false);
+                return;
+              }
+
+              const currentBodyText = await this.page.evaluate(() => document.body.innerText).catch(() => '');
+              if (this.detectSecurityChallenge(currentUrl, currentBodyText)) {
+                terminalRejectionError = new UnsupportedMeetingError(
+                  'GOOGLE_SECURITY_CHALLENGE: Google presented a security/CAPTCHA verification challenge while waiting for admission.',
+                  'SIGN_IN_PAGE'
+                );
+                finishWaiting(false);
+                return;
+              }
+
+              if (this.isGuestAccessRejectedText(currentBodyText)) {
+                terminalRejectionError = new UnsupportedMeetingError(
+                  'GUEST_ACCESS_REJECTED: Google Meet blocked anonymous guest entry ("You can\'t join this video call").',
+                  'UNSUPPORTED_PAGE'
+                );
+                finishWaiting(false);
                 return;
               }
 
             const detectLobbyModeHostWaitingText = async (): Promise<'WAITING_FOR_HOST_TO_ADMIT_BOT' | 'WAITING_REQUEST_TIMEOUT' | 'LOBBY_MODE_NOT_ACTIVE' | 'UNABLE_TO_DETECT_LOBBY_MODE'> => {
               try {
-                const lobbyHostWaitingTexts = [
-                  GOOGLE_LOBBY_MODE_HOST_TEXT,
-                  'Bitte warten Sie, bis Sie vom Organisator',
-                ];
-                for (const text of lobbyHostWaitingTexts) {
-                  const lobbyModeHostWaitingText = await this.page.getByText(text);
-                  if (await lobbyModeHostWaitingText.count() > 0 && await lobbyModeHostWaitingText.first().isVisible()) {
-                    return 'WAITING_FOR_HOST_TO_ADMIT_BOT';
-                  }
-                }
-
                 const requestTimeoutTexts = [
                   GOOGLE_REQUEST_TIMEOUT,
                   'Niemand hat auf Ihre Teilnahmeanfrage geantwortet',
@@ -350,6 +851,19 @@ export class GoogleMeetBot extends MeetBotBase {
                   }
                 }
 
+                const lobbyHostWaitingTexts = [
+                  GOOGLE_LOBBY_MODE_HOST_TEXT,
+                  'Bitte warten Sie, bis Sie vom Organisator',
+                  'Asking to join',
+                  "You'll join the call when someone lets you in",
+                ];
+                for (const text of lobbyHostWaitingTexts) {
+                  const lobbyModeHostWaitingText = await this.page.getByText(text);
+                  if (await lobbyModeHostWaitingText.count() > 0 && await lobbyModeHostWaitingText.first().isVisible()) {
+                    return 'WAITING_FOR_HOST_TO_ADMIT_BOT';
+                  }
+                }
+
                 return 'LOBBY_MODE_NOT_ACTIVE';
               }
               catch (e) {
@@ -358,9 +872,43 @@ export class GoogleMeetBot extends MeetBotBase {
               }
             };
 
+            let botWasDeniedAccess = false;
+            try {
+              const deniedText = await this.page.getByText(GOOGLE_REQUEST_DENIED);
+              if (await deniedText.count() > 0 && await deniedText.isVisible()) {
+                botWasDeniedAccess = true;
+              }
+            } catch {}
+
+            if (botWasDeniedAccess) {
+              this._logger.info('Google Meet Bot is denied access to the meeting...', { userId, teamId });
+              finishWaiting(false);
+              return;
+            }
+
+            const lobbyModeHostWaitingText = await detectLobbyModeHostWaitingText();
+            if (lobbyModeHostWaitingText === 'WAITING_REQUEST_TIMEOUT') {
+              this._logger.info('Lobby Mode: Google Meet Bot join request timed out...', { userId, teamId });
+              lobbyRequestTimedOut = true;
+              finishWaiting(false);
+              return;
+            }
+
+            if (lobbyModeHostWaitingText === 'WAITING_FOR_HOST_TO_ADMIT_BOT') {
+              this._logger.info('Lobby Mode: Google Meet Bot is waiting for the host to admit it...', { userId, teamId });
+              if (!emittedWaitingForAdmission) {
+                emittedWaitingForAdmission = true;
+                pushState('waiting_for_admission');
+                await patchBotStatus(
+                  { botId, eventId, provider: 'google', status: ['waiting_for_admission'], token: bearerToken || '' },
+                  this._logger
+                ).catch(() => {});
+              }
+              return;
+            }
+
             let peopleElement;
             let callButtonElement;
-            let botWasDeniedAccess = false;
 
             try {
               peopleElement = await this.page.locator('button[aria-label^="People"], button[aria-label^="Personen"]').first().isVisible({ timeout: 500 }).catch(() => false);
@@ -381,104 +929,73 @@ export class GoogleMeetBot extends MeetBotBase {
             }
 
             if (peopleElement || callButtonElement) {
-              // Here check the "lobby mode" that waits for the Host to join the meeting or for the Host to admit the bot
-              const lobbyModeHostWaitingText = await detectLobbyModeHostWaitingText();
-              if (lobbyModeHostWaitingText === 'WAITING_FOR_HOST_TO_ADMIT_BOT') {
-                this._logger.info('Lobbdy Mode: Google Meet Bot is waiting for the host to admit it...', { userId, teamId });
-              } else if (lobbyModeHostWaitingText === 'WAITING_REQUEST_TIMEOUT') {
-                this._logger.info('Lobby Mode: Google Meet Bot join request timed out...', { userId, teamId });
-                lobbyRequestTimedOut = true;
-                clearInterval(waitInterval);
-                clearTimeout(waitTimeout);
-                resolveWaiting(false);
-                return;
-              } else {
-                // Additional check: Verify we can actually see participants (not just UI buttons)
-                // The "Leave call" button can exist even in lobby waiting state
-                try {
-                  const participantCountDetected = await this.page.evaluate(() => {
-                    try {
-                      // Look for People button with participant count
-                      const peopleButton = document.querySelector('button[aria-label^="People"]');
-                      if (peopleButton) {
-                        const ariaLabel = peopleButton.getAttribute('aria-label');
-                        // Check if we can see participant count (e.g., "People - 2 joined")
-                        const match = ariaLabel?.match(/People.*?(\d+)/);
-                        if (match && parseInt(match[1]) >= 1) {
-                          return true;
-                        }
-                      }
-
-                      // Alternative: Check if participant count is visible in the DOM
-                      const allButtons = Array.from(document.querySelectorAll('button'));
-                      for (const btn of allButtons) {
-                        const label = btn.getAttribute('aria-label');
-                        if (label && /People.*?\d+/.test(label)) {
-                          return true;
-                        }
-                      }
-
-                      // Fallback: Check for text that indicates we're in the call
-                      const bodyText = document.body.innerText;
-                      if (bodyText.includes('You have joined the call') ||
-                          bodyText.includes('other person in the call') ||
-                          bodyText.includes('people in the call') ||
-                          bodyText.includes('Du nimmst an diesem Anruf teil') ||
-                          bodyText.includes('Der Anruf hat einen weiteren Teilnehmer') ||
-                          bodyText.includes('Teilnehmer sind beigetreten')) {
+              // Additional check: Verify we can actually see participants (not just UI buttons)
+              // The "Leave call" button can exist even in lobby waiting state
+              try {
+                const participantCountDetected = await this.page.evaluate(() => {
+                  try {
+                    // Look for People button with participant count
+                    const peopleButton = document.querySelector('button[aria-label^="People"]');
+                    if (peopleButton) {
+                      const ariaLabel = peopleButton.getAttribute('aria-label');
+                      // Check if we can see participant count (e.g., "People - 2 joined")
+                      const match = ariaLabel?.match(/People.*?(\d+)/);
+                      if (match && parseInt(match[1]) >= 1) {
                         return true;
                       }
-
-                      // Fallback: Check for Leave call button which indicates we're in a call
-                      const leaveCallButton = document.querySelector('button[aria-label="Leave call"], button[aria-label="Anruf verlassen"]');
-                      if (leaveCallButton) {
-                        // If we have Leave call button AND no lobby mode text, we're likely in the call
-                        const hasLobbyText = bodyText.includes('Asking to join') ||
-                                            bodyText.includes('You\'re the only one here') ||
-                                            bodyText.includes('Teilnahme erbitten') ||
-                                            bodyText.includes('Bitte warten Sie, bis Sie vom Organisator');
-                        if (!hasLobbyText) {
-                          return true;
-                        }
-                      }
-
-                      return false;
-                    } catch (e) {
-                      return false;
                     }
-                  });
 
-                  if (participantCountDetected) {
-                    this._logger.info('Google Meet Bot is entering the meeting...', { userId, teamId });
-                    clearInterval(waitInterval);
-                    clearTimeout(waitTimeout);
-                    resolveWaiting(true);
-                    return;
-                  } else {
-                    this._logger.info('People button found but participant count not visible yet - continuing to wait...', { userId, teamId });
-                    return;
+                    // Alternative: Check if participant count is visible in the DOM
+                    const allButtons = Array.from(document.querySelectorAll('button'));
+                    for (const btn of allButtons) {
+                      const label = btn.getAttribute('aria-label');
+                      if (label && /People.*?\d+/.test(label)) {
+                        return true;
+                      }
+                    }
+
+                    // Fallback: Check for text that indicates we're in the call
+                    const bodyText = document.body.innerText;
+                    if (bodyText.includes('You have joined the call') ||
+                        bodyText.includes('other person in the call') ||
+                        bodyText.includes('people in the call') ||
+                        bodyText.includes('Du nimmst an diesem Anruf teil') ||
+                        bodyText.includes('Der Anruf hat einen weiteren Teilnehmer') ||
+                        bodyText.includes('Teilnehmer sind beigetreten')) {
+                      return true;
+                    }
+
+                    // Fallback: Check for Leave call button which indicates we're in a call
+                    const leaveCallButton = document.querySelector('button[aria-label="Leave call"], button[aria-label="Anruf verlassen"]');
+                    if (leaveCallButton) {
+                      // If we have Leave call button AND no lobby mode text, we're likely in the call
+                      const hasLobbyText = bodyText.includes('Asking to join') ||
+                                          bodyText.includes('You\'re the only one here') ||
+                                          bodyText.includes('Teilnahme erbitten') ||
+                                          bodyText.includes('Bitte warten Sie, bis Sie vom Organisator');
+                      if (!hasLobbyText) {
+                        return true;
+                      }
+                    }
+
+                    return false;
+                  } catch (e) {
+                    return false;
                   }
-                } catch (e) {
-                  this._logger.error('Error checking participant visibility', { error: e });
+                });
+
+                if (participantCountDetected) {
+                  this._logger.info('Google Meet Bot is entering the meeting...', { userId, teamId });
+                  finishWaiting(true);
+                  return;
+                } else {
+                  this._logger.info('People button found but participant count not visible yet - continuing to wait...', { userId, teamId });
                   return;
                 }
-              }              
-            }
-
-            try {
-              const deniedText = await this.page.getByText(GOOGLE_REQUEST_DENIED);
-              if (await deniedText.count() > 0 && await deniedText.isVisible()) {
-                botWasDeniedAccess = true;
+              } catch (e) {
+                this._logger.error('Error checking participant visibility', { error: e });
+                return;
               }
-            }
-            catch(e) {
-              //do nothing
-            }
-            if (botWasDeniedAccess) {
-              this._logger.info('Google Meet Bot is denied access to the meeting...', { userId, teamId });
-              clearInterval(waitInterval);
-              clearTimeout(waitTimeout);
-              resolveWaiting(false);
             }
           } catch(e) {
             this._logger.error(
@@ -496,7 +1013,18 @@ export class GoogleMeetBot extends MeetBotBase {
       }
 
       if (!waitingAtLobbySuccess) {
-        const bodyText = redirectedFromMeetBodyText ?? await this.page.evaluate(() => document.body.innerText);
+        if (terminalRejectionError) {
+          throw terminalRejectionError;
+        }
+
+        const bodyText = redirectedFromMeetBodyText ?? await this.page.evaluate(() => document.body.innerText).catch(() => '');
+
+        if (this.isGuestAccessRejectedText(bodyText || '')) {
+          throw new UnsupportedMeetingError(
+            'GUEST_ACCESS_REJECTED: Google Meet blocked anonymous guest entry ("You can\'t join this video call").',
+            'UNSUPPORTED_PAGE'
+          );
+        }
 
         const userDenied = (bodyText || '')?.includes(GOOGLE_REQUEST_DENIED);
 
@@ -505,14 +1033,33 @@ export class GoogleMeetBot extends MeetBotBase {
           waitingAtLobbySuccess,
           redirectedFromMeetUrl,
           lobbyRequestTimedOut,
+          timedOutWaitingForAdmission,
           joinRequestAttempt,
           maxJoinRequestAttempts,
           bodyText
         });
 
-        const shouldRetryJoinRequest = !userDenied &&
+        if (userDenied) {
+          throw new WaitingAtLobbyRetryError(
+            'HOST_DENIED: Someone in the call denied your request to join.',
+            bodyText ?? '',
+            false,
+            0
+          );
+        }
+
+        if (lobbyRequestTimedOut || timedOutWaitingForAdmission) {
+          throw new WaitingAtLobbyRetryError(
+            `GUEST_ADMISSION_TIMEOUT: Host did not admit the bot within ${config.guestAdmissionTimeoutSeconds}s.`,
+            bodyText ?? '',
+            false,
+            0
+          );
+        }
+
+        const shouldRetryJoinRequest =
           joinRequestAttempt < maxJoinRequestAttempts &&
-          (Boolean(redirectedFromMeetUrl) || lobbyRequestTimedOut);
+          Boolean(redirectedFromMeetUrl);
 
         if (shouldRetryJoinRequest) {
           continue;
@@ -520,26 +1067,36 @@ export class GoogleMeetBot extends MeetBotBase {
 
         const errorMessage = redirectedFromMeetUrl ?
           `Google Meet bot was redirected away from the meeting while waiting for admission: ${redirectedFromMeetUrl}` :
-          'Google Meet bot could not enter the meeting...';
+          'GUEST_ADMISSION_TIMEOUT: Google Meet bot could not enter the meeting...';
         throw new WaitingAtLobbyRetryError(errorMessage, bodyText ?? '', false, 0);
       }
       }
 
       if (!joinedMeeting) {
-        throw new WaitingAtLobbyRetryError('Google Meet bot could not enter the meeting...', '', false, 0);
+        throw new WaitingAtLobbyRetryError('GUEST_ADMISSION_TIMEOUT: Google Meet bot could not enter the meeting...', '', false, 0);
       }
     } catch(lobbyError) {
+      if (!this.latestDiagnostics) {
+        this.latestDiagnostics = await this.collectSafeDiagnostics(userDataDir).catch(() => undefined);
+      }
       this._logger.info('Closing the browser on error...', lobbyError);
-      if (isExternalBrowserContext(this.page.context())) {
+      const context = this.page.context();
+      if (isExternalBrowserContext(context)) {
         await this.page.close();
       } else {
-        await this.page.context().browser()?.close();
+        const browser = context.browser();
+        if (browser?.isConnected()) {
+          await browser.close();
+        } else {
+          await context.close();
+        }
       }
 
       throw lobbyError;
     }
 
     pushState('joined');
+    await patchBotStatus({ botId, eventId, provider: 'google', status: ['joined', 'recording'], token: bearerToken || '' }, this._logger).catch(() => {});
 
     try {
       this._logger.info('Waiting for the "Got it" button...');
@@ -639,6 +1196,25 @@ export class GoogleMeetBot extends MeetBotBase {
       this._logger.info('Error checking/dismissing device notifications...', { error });
     }
 
+    // Enable Google Meet closed captions for ground-truth transcript extraction
+    try {
+      this._logger.info('Attempting to turn on Google Meet captions...');
+      await this.page.keyboard.press('c');
+      await this.page.waitForTimeout(500);
+
+      // Check if captions button needs explicit clicking
+      const ccBtn = this.page.locator('button[aria-label*="Turn on captions" i], button[aria-label*="Untertitel aktivieren" i], button[aria-label*="captions" i]').first();
+      if (await ccBtn.isVisible({ timeout: 1500 }).catch(() => false)) {
+        const isAlreadyOn = await ccBtn.getAttribute('aria-pressed').catch(() => 'false');
+        if (isAlreadyOn !== 'true') {
+          await ccBtn.click({ force: true }).catch(() => {});
+          this._logger.info('Clicked Turn on captions button.');
+        }
+      }
+    } catch (e) {
+      this._logger.warn('Captions toggle attempt non-fatal error:', e);
+    }
+
     // Recording the meeting page
     this._logger.info('Begin recording...');
     await this.recordMeetingPage({ teamId, eventId, userId, botId, uploader });
@@ -653,9 +1229,12 @@ export class GoogleMeetBot extends MeetBotBase {
     const duration = config.maxRecordingDuration * 60 * 1000;
     const inactivityLimit = config.inactivityLimit * 60 * 1000;
     const loneParticipantExitDelayMs = config.loneParticipantExitDelaySeconds * 1000;
+    const processingTime = 0.2 * 60 * 1000;
+    const waitingPromise: WaitPromise = getWaitingPromise(processingTime + duration);
+    this.currentWaitingPromise = waitingPromise;
 
     // Capture and send the browser console logs to Node.js context
-    this.page?.on('console', async msg => {
+    this.page?.on('console', async (msg: any) => {
       try {
         await browserLogCaptureCallback(this._logger, msg);
       } catch(err) {
@@ -668,6 +1247,22 @@ export class GoogleMeetBot extends MeetBotBase {
 
       const buffer = Buffer.from(data, 'base64');
       await uploader.saveDataToTempFile(buffer);
+    });
+
+    await this.page.exposeFunction('screenAppSendCaption', async (slightlySecretId: string, captionText: string) => {
+      if (slightlySecretId !== this.slightlySecretId || !captionText) return;
+      const trimmed = captionText.trim();
+      if (!this.capturedCaptions.includes(trimmed)) {
+        this.capturedCaptions.push(trimmed);
+        try {
+          const fs = require('fs');
+          const path = require('path');
+          const destDir = path.resolve(process.cwd(), 'assets', 'recordings');
+          if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+          const capFile = path.join(destDir, `${botId || 'latest'}_captions.txt`);
+          fs.writeFileSync(capFile, this.capturedCaptions.join('\n\n'), 'utf8');
+        } catch {}
+      }
     });
 
     await this.page.exposeFunction('screenAppMeetEnd', (slightlySecretId: string, recordedDurationSeconds?: number) => {
@@ -684,6 +1279,70 @@ export class GoogleMeetBot extends MeetBotBase {
     });
 
     const { mimeTypes } = getRecordingMimeTypesForExtension(config.uploaderFileExtension);
+
+    // Launch dedicated PulseAudio background audio recorder
+    const pulseAudioPath = (uploader as any).getPulseAudioPath
+      ? (uploader as any).getPulseAudioPath()
+      : path.join(process.cwd(), 'dist', '_tempvideo', `${botId || 'audio'}_pulse.opus`);
+
+    let audioRecorderProcess: any = null;
+    try {
+      const fs = require('fs');
+      const pathMod = require('path');
+      fs.mkdirSync(pathMod.dirname(pulseAudioPath), { recursive: true });
+
+      const pulseEnv = { ...process.env };
+      if (config.googleChromeCdpUrl) {
+        try {
+          const cdpHost = new URL(config.googleChromeCdpUrl).hostname;
+          pulseEnv.PULSE_SERVER = `tcp:${cdpHost}:4713`;
+        } catch {}
+      }
+
+      this._logger.info('[PULSE-AUDIO] Starting background PulseAudio recorder...', {
+        pulseAudioPath,
+        pulseServer: pulseEnv.PULSE_SERVER || 'default',
+      });
+
+      const { spawn } = require('child_process');
+      audioRecorderProcess = spawn('/usr/bin/ffmpeg', [
+        '-nostdin',
+        '-y',
+        '-loglevel', 'warning',
+        '-f', 'pulse',
+        '-i', 'virtual_output.monitor',
+        '-c:a', 'libopus',
+        '-b:a', '128k',
+        '-ar', '48000',
+        '-ac', '2',
+        pulseAudioPath,
+      ], {
+        env: pulseEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      audioRecorderProcess?.on('error', (err: any) => {
+        this._logger.warn('[PULSE-AUDIO] PulseAudio recording process error:', err);
+      });
+      audioRecorderProcess?.on('exit', (code: any) => {
+        this._logger.info(`[PULSE-AUDIO] PulseAudio recording process exited with code ${code}`);
+      });
+    } catch (recorderErr) {
+      this._logger.warn('[PULSE-AUDIO] Failed to start PulseAudio background recorder:', recorderErr);
+    }
+
+    const stopAudioRecorder = async () => {
+      if (audioRecorderProcess && !audioRecorderProcess.killed) {
+        this._logger.info('[PULSE-AUDIO] Stopping PulseAudio recording process...');
+        try {
+          audioRecorderProcess.kill('SIGINT');
+        } catch {}
+        await new Promise((r) => setTimeout(r, 600));
+        if (!audioRecorderProcess.killed) {
+          try { audioRecorderProcess.kill('SIGTERM'); } catch {}
+        }
+      }
+    };
 
     // Inject the MediaRecorder code into the browser context using page.evaluate
     await this.page.evaluate(
@@ -715,20 +1374,151 @@ export class GoogleMeetBot extends MeetBotBase {
             return;
           }
           
-          const stream: MediaStream = await (navigator.mediaDevices as any).getDisplayMedia({
-            video: true,
-            audio: {
-              autoGainControl: false,
-              channels: 2,
-              channelCount: 2,
-              echoCancellation: false,
-              noiseSuppression: false,
-            },
-            preferCurrentTab: true,
-          });
+          let stream: MediaStream;
+          try {
+            // Primary: tab-targeted capture with standard audio enabled for Chrome CDP loopback
+            stream = await (navigator.mediaDevices as any).getDisplayMedia({
+              video: { displaySurface: 'browser' },
+              audio: true,
+              preferCurrentTab: true,
+              selfBrowserSurface: 'include',
+              systemAudio: 'include',
+            });
+          } catch (e1) {
+            console.warn('Primary tab capture failed, trying fallback options...', e1);
+            try {
+              stream = await (navigator.mediaDevices as any).getDisplayMedia({
+                video: { displaySurface: 'browser' },
+                audio: {
+                  autoGainControl: false,
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                },
+                preferCurrentTab: true,
+                selfBrowserSurface: 'include',
+                systemAudio: 'include',
+              });
+            } catch (e2) {
+              console.warn('Second tab capture failed, trying plain video/audio...', e2);
+              try {
+                stream = await (navigator.mediaDevices as any).getDisplayMedia({
+                  video: true,
+                  audio: true,
+                  preferCurrentTab: true,
+                });
+              } catch (e3) {
+                console.warn('Third getDisplayMedia failed, falling back to video only...', e3);
+                stream = await (navigator.mediaDevices as any).getDisplayMedia({
+                  video: { displaySurface: 'browser' },
+                  audio: false,
+                  preferCurrentTab: true,
+                });
+              }
+            }
+          }
 
           // Check if we actually got audio tracks
-          const audioTracks = stream.getAudioTracks();
+          let audioTracks = stream.getAudioTracks();
+
+          // Connect any in-page audio elements (WebRTC peer audio streams) to the recording stream
+          try {
+            const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+            if (AudioContextClass) {
+              const audioCtx = new AudioContextClass();
+              const dest = audioCtx.createMediaStreamDestination();
+
+              // Route existing stream audio into mixer destination if present
+              if (audioTracks.length > 0) {
+                try {
+                  const source = audioCtx.createMediaStreamSource(stream);
+                  source.connect(dest);
+                } catch (e) {}
+              }
+
+              // Hook into intercepted WebRTC peer audio streams
+              const attachPeerStreams = () => {
+                const peerStreams = (window as any).__remoteAudioStreams || [];
+                peerStreams.forEach((pStream: MediaStream) => {
+                  try {
+                    if (!(pStream as any).__screenapp_captured) {
+                      (pStream as any).__screenapp_captured = true;
+                      const pSource = audioCtx.createMediaStreamSource(pStream);
+                      pSource.connect(dest);
+                      console.log('[WEBRTC-INTERCEPT] Connected intercepted remote stream into AudioContext destination');
+                    }
+                  } catch (e) {}
+                });
+              };
+              attachPeerStreams();
+              setInterval(attachPeerStreams, 1500);
+
+              // Hook into all HTMLAudioElement nodes rendering remote peer audio
+              const attachAudioElements = () => {
+                document.querySelectorAll('audio').forEach((el) => {
+                  try {
+                    if (!(el as any).__screenapp_captured) {
+                      (el as any).__screenapp_captured = true;
+                      const audioSrc = audioCtx.createMediaElementSource(el);
+                      audioSrc.connect(dest);
+                      audioSrc.connect(audioCtx.destination);
+                    }
+                  } catch (e) {}
+                });
+              };
+
+              attachAudioElements();
+              setInterval(attachAudioElements, 2000);
+
+              const mixedTracks = dest.stream.getAudioTracks();
+              if (mixedTracks.length > 0) {
+                // Remove the silent/tick tab audio track so only the real participant audio is recorded
+                stream.getAudioTracks().forEach(t => stream.removeTrack(t));
+                mixedTracks.forEach(t => stream.addTrack(t));
+                audioTracks = stream.getAudioTracks();
+                console.log('Successfully replaced silent tab track with mixed WebRTC peer audio.');
+              }
+            }
+          } catch (bridgeErr) {
+            console.warn('WebRTC audio bridge error (non-fatal):', bridgeErr);
+          }
+
+          // Live Google Meet Closed Caption Observer + Speech Activity Tracker
+          let lastRealSpeechAt = Date.now();
+          let sawParticipantLeftToast = false;
+          try {
+            const knownCaptions = new Set<string>();
+            const captionObserver = new MutationObserver(() => {
+              try {
+                // Common Google Meet caption selectors
+                const captionNodes = document.querySelectorAll('[aria-live="polite"], .nM6dFd, div[jscontroller="D1tHje"]');
+                captionNodes.forEach((node) => {
+                  const text = (node as HTMLElement).innerText || node.textContent || '';
+                  const trimmed = text.trim();
+                  if (trimmed.length > 2 && !knownCaptions.has(trimmed)) {
+                    knownCaptions.add(trimmed);
+                    if (/\bhas left the meeting\b/i.test(trimmed)) {
+                      sawParticipantLeftToast = true;
+                    } else if (!/^(language|English|format_size|Font size|circle|Font colour|settings|Open caption settings|Live captions are on)/i.test(trimmed) && !/\bhas joined\b/i.test(trimmed)) {
+                      lastRealSpeechAt = Date.now();
+                    }
+                    if ((window as any).screenAppSendCaption) {
+                      (window as any).screenAppSendCaption(slightlySecretId, trimmed);
+                    }
+                  }
+                });
+              } catch (e) {}
+            });
+
+            captionObserver.observe(document.body, {
+              childList: true,
+              subtree: true,
+              characterData: true,
+            });
+            console.log('Live caption MutationObserver active on document.body.');
+          } catch (ccErr) {
+            console.warn('Caption observer registration error:', ccErr);
+          }
+
           const hasAudioTracks = audioTracks.length > 0;
           
           if (!hasAudioTracks) {
@@ -828,9 +1618,30 @@ export class GoogleMeetBot extends MeetBotBase {
           let hasSeenOtherParticipant = false;
           let aloneSince: number | null = null;
 
+          const hasOnlyAiAssistantsLeft = (): boolean => {
+            try {
+              const nameEls = Array.from(
+                document.querySelectorAll('[data-participant-id] [data-self-name], [data-participant-id] .zWGUib, [data-participant-id] .cS7aqe')
+              );
+              const names = nameEls
+                .map((el) => ((el as HTMLElement).innerText || el.textContent || '').trim())
+                .filter((n) => n.length > 0 && n.toLowerCase() !== 'you');
+              if (names.length === 0) return false;
+              const botNameRe = /('s\s+assistant$|\bassistant\b|\bnotetaker\b|read\.ai|fireflies|otter|fathom|tl;dv|avoma|grain)/i;
+              return names.every((n) => botNameRe.test(n));
+            } catch {
+              return false;
+            }
+          };
+
           const shouldStopForParticipantCount = (contributors: number) => {
             const now = Date.now();
-            if (contributors >= 2) {
+            const effectivelyAlone =
+              contributors <= 1 ||
+              hasOnlyAiAssistantsLeft() ||
+              (contributors <= 2 && sawParticipantLeftToast && now - lastRealSpeechAt >= loneParticipantExitDelayMs);
+
+            if (!effectivelyAlone && contributors >= 2) {
               hasSeenOtherParticipant = true;
               aloneSince = null;
               return false;
@@ -839,7 +1650,7 @@ export class GoogleMeetBot extends MeetBotBase {
             if (hasSeenOtherParticipant) {
               if (aloneSince === null) {
                 aloneSince = now;
-                console.log('Bot is alone after previously seeing participants; waiting before ending recording.');
+                console.log('Bot is alone (or only other bots remain); starting empty-room exit countdown.');
               }
               return now - aloneSince >= loneParticipantExitDelayMs;
             }
@@ -1098,6 +1909,12 @@ export class GoogleMeetBot extends MeetBotBase {
                   if (audioActivity < silenceThreshold) {
                     silenceDuration += 100; // Check every 100ms
                     if (silenceDuration >= inactivityLimit) {
+                        // When PulseAudio captures Chrome playback directly, the DOM MediaStream Analyser reads 0.00 even during active speech.
+                        if (audioActivitySum === 0) {
+                          console.warn('In-tab WebAudio analyser read 0.00 activity (audio routed via PulseAudio). Disabling silence exit; relying on 5-min empty-room presence detection and max duration.');
+                          monitor = false;
+                          return;
+                        }
                         console.warn('Detected silence in Google Meet and ending the recording on team:', userId, teamId);
                         console.log('Silence detection stats - Avg audio activity:', (audioActivitySum / totalChecks).toFixed(2), 'Checks performed:', totalChecks);
                         monitor = false;
@@ -1264,8 +2081,6 @@ export class GoogleMeetBot extends MeetBotBase {
     );
   
     this._logger.info('Waiting for recording duration', config.maxRecordingDuration, 'minutes...');
-    const processingTime = 0.2 * 60 * 1000;
-    const waitingPromise: WaitPromise = getWaitingPromise(processingTime + duration);
 
     waitingPromise.promise.then(async () => {
       const context = this.page.context();
@@ -1284,6 +2099,10 @@ export class GoogleMeetBot extends MeetBotBase {
       this._logger.info('Recording stopped and meeting left; finalizing upload next...', { eventId, botId, userId, teamId });
     });
 
-    await waitingPromise.promise;
+    try {
+      await waitingPromise.promise;
+    } finally {
+      await stopAudioRecorder();
+    }
   }
 }

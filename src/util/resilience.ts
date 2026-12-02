@@ -32,8 +32,14 @@ export async function retryActionWithWait<T>(
     try {
       const result = await action();
       return result;
-    } catch (err) {
+    } catch (err: any) {
       lastError = err;
+      if (err?.retryable === false) {
+        if (typeof onError === 'function') {
+          await onError();
+        }
+        throw err;
+      }
       if (attempt < attempts) {
         logger.warn(`Retry ${attempt} on "${actionName}" action`);
         await sleepUntil(waitMs);

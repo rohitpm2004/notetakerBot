@@ -32,8 +32,23 @@ export const uploadDebugImage = async (
   opts?: UploadOption
 ) => {
   try {
+    // Save to local assets/screenshots directory for immediate debugging
+    try {
+      const fs = require('fs');
+      const path = require('path');
+      const debugDir = path.resolve(__dirname, '../../assets/screenshots');
+      if (!fs.existsSync(debugDir)) {
+        fs.mkdirSync(debugDir, { recursive: true });
+      }
+      const safeTime = new Date().toISOString().replace(/[:.]/g, '-');
+      const filePath = path.join(debugDir, `${fileName}-${safeTime}.png`);
+      fs.writeFileSync(filePath, buffer);
+      logger.info(`[DEBUG-SCREENSHOT] Saved local screenshot: ${filePath}`);
+    } catch (saveErr) {
+      logger.warn('[DEBUG-SCREENSHOT] Failed to save local screenshot', saveErr);
+    }
+
     if (NODE_ENV === 'development') {
-      // TODO add disk based file saving
       return;
     }
     logger.info('Begin upload Debug Image', userId);

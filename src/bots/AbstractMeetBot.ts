@@ -22,6 +22,10 @@ export interface JoinParams {
   botId?: string;
   eventId?: string;
   uploader: IUploader;
+  identityMode?: 'DEDICATED_ACCOUNT' | 'GUEST_BEST_EFFORT' | 'BLOCKED_AUTH_REQUIRED';
+  botIdentityId?: string;
+  storageState?: Record<string, unknown>;
+  userDataDir?: string;
 }
 
 export abstract class AbstractMeetBot {

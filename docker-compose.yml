@@ -1,6 +1,7 @@
 services:
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
     # Host-published port is configurable via REDIS_PORT_HOST (default 6379) so it
     # can dodge another local Redis already using :6379:
     #   REDIS_PORT_HOST=6380 docker compose up
@@ -18,6 +19,7 @@ services:
 
   meeting-bot:
     platform: linux/amd64
+    restart: unless-stopped
     build:
       context: .
       dockerfile: Dockerfile.development
@@ -38,8 +40,9 @@ services:
       # Google increasingly blocks). Set GOOGLE_CHROME_CDP_URL= (empty) to fall
       # back to the in-container browser. See README.md (Usage → Join a Google Meet).
       - GOOGLE_CHROME_CDP_URL=${GOOGLE_CHROME_CDP_URL-http://chrome-cdp:9223}
+      - AUTH_BASE_URL_V2=http://host.docker.internal:5000/v2
     ports:
-      - "3000:3000"
+      - "3001:3000"
     # Local dev only: one stable name for "the machine running Docker", so the
     # container can reach services on the host — object storage, Mongo, Redis, the
     # backend itself. Needed because some addresses must be identical on both
@@ -47,6 +50,7 @@ services:
     # 127.0.0.1 and hand the container host.docker.internal. Map it to 127.0.0.1 in
     # the host machine's hosts file. Harmless when unused.
     extra_hosts:
+      - "host.docker.internal:host-gateway"
       - "host.internal:host-gateway"
     volumes:
       - .:/usr/src/app
@@ -69,6 +73,58 @@ services:
   # only — never publish the CDP port to the host. See README.md (Usage → Join a Google Meet).
   chrome-cdp:
     platform: linux/amd64
+    restart: unless-stopped
+    image: bot-engine-chrome-cdp
+    build:
+      context: .
+      dockerfile: Dockerfile.chrome-cdp
+    shm_size: "1gb"
+    expose:
+      - "9223"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9223/json/version"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Worker 2: Secondary independent bot runner for concurrent meetings
+  meeting-bot-2:
+    platform: linux/amd64
+    restart: unless-stopped
+    image: bot-engine-meeting-bot
+    build:
+      context: .
+      dockerfile: Dockerfile.development
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=development
+      - REDIS_HOST=${REDIS_HOST:-redis}
+      - GOOGLE_CHROME_CDP_URL=http://chrome-cdp-2:9223
+      - AUTH_BASE_URL_V2=http://host.docker.internal:5000/v2
+    ports:
+      - "3002:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "host.internal:host-gateway"
+    volumes:
+      - .:/usr/src/app
+      - ./.chrome-worker-2:/usr/src/app/.chrome
+      - ./assets/screenshots/worker-2:/usr/src/app/assets/screenshots
+      - ./debug-videos/worker-2:/usr/src/app/debug-videos
+      - /usr/src/app/node_modules
+    command: ["/bin/bash", "./start.sh"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      chrome-cdp-2:
+        condition: service_healthy
+
+  # Worker 2 Chrome CDP Sidecar: Completely isolated browser context & Xvfb/PulseAudio
+  chrome-cdp-2:
+    platform: linux/amd64
+    restart: unless-stopped
+    image: bot-engine-chrome-cdp
     build:
       context: .
       dockerfile: Dockerfile.chrome-cdp

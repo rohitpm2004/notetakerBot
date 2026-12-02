@@ -10,6 +10,10 @@ assets/videos
 __pycache__/
 .env
 .chrome/
+google_auth.json
+google_auth.json.bak
+google_account.json
+assets/recordings/
 gcp-key
 assets/screenshots
 /data
@@ -20,3 +24,5 @@ debug-videos/
 compose.override.yml
 compose.override.yml.bak
 docker-compose.override.yml
+
+.chrome-worker-2/

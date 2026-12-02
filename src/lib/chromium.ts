@@ -1,20 +1,59 @@
-import { Browser, BrowserContext, Page } from 'playwright';
-import { chromium } from 'playwright-extra';
-import StealthPlugin from 'puppeteer-extra-plugin-stealth';
+import path from 'node:path';
+import { Browser, BrowserContext, chromium, Page } from 'playwright';
 import config from '../config';
+import { KnownError } from '../error';
 import { getCorrelationIdLog } from '../util/logger';
-
-const stealthPlugin = StealthPlugin();
-stealthPlugin.enabledEvasions.delete('iframe.contentWindow');
-stealthPlugin.enabledEvasions.delete('media.codecs');
-chromium.use(stealthPlugin);
 
 export type BotType = 'microsoft' | 'google' | 'zoom';
 
 const externalBrowserContexts = new WeakSet<BrowserContext>();
+const activeProfileLocks = new Set<string>();
 
 export function isExternalBrowserContext(context?: BrowserContext | null): boolean {
   return Boolean(context && externalBrowserContexts.has(context));
+}
+
+function formatBrowserError(
+  prefix: 'CHROME_START_FAILURE' | 'CDP_CONNECTION_FAILURE',
+  err: unknown
+): KnownError {
+  const raw = err instanceof Error ? err.message : String(err);
+  const message = raw.startsWith(`${prefix}:`) ? raw : `${prefix}: ${raw}`;
+  const wrapped = new KnownError(message, false, 0);
+  if (err instanceof Error && err.stack) {
+    wrapped.stack = err.stack;
+  }
+  return wrapped;
+}
+
+async function installWebRtcAudioIntercept(context: BrowserContext): Promise<void> {
+  await context.addInitScript(() => {
+    // Intercept WebRTC remote audio streams directly at the peer connection level
+    try {
+      const globalWin = window as any;
+      globalWin.__remoteAudioStreams = globalWin.__remoteAudioStreams || [];
+      const OrigPeerConnection = window.RTCPeerConnection;
+      if (OrigPeerConnection) {
+        window.RTCPeerConnection = function(...args: any[]) {
+          const pc = new (OrigPeerConnection as any)(...args);
+          pc.addEventListener('track', (event: any) => {
+            if (event.track && event.track.kind === 'audio') {
+              console.log('[WEBRTC-INTERCEPT] Captured remote audio track from peer connection');
+              if (event.streams && event.streams[0]) {
+                globalWin.__remoteAudioStreams.push(event.streams[0]);
+              } else {
+                globalWin.__remoteAudioStreams.push(new MediaStream([event.track]));
+              }
+            }
+          });
+          return pc;
+        } as any;
+        window.RTCPeerConnection.prototype = OrigPeerConnection.prototype;
+      }
+    } catch (e) {
+      console.warn('[WEBRTC-INTERCEPT] Error hooking RTCPeerConnection:', e);
+    }
+  });
 }
 
 async function resizeBrowserWindow(page: Page, size: { width: number; height: number }, correlationId: string) {
@@ -111,6 +150,9 @@ async function launchPersistentContextWithTimeout(launchFn: () => Promise<Browse
           clearTimeout(timeoutId);
           console.log(`${getCorrelationIdLog(correlationId)} Persistent browser launch function success!`);
           resolve(result);
+        } else {
+          // Close late-resolving Chrome so SingletonLock is not orphaned after timeout
+          result.close().catch(() => {});
         }
       })
       .catch(err => {
@@ -124,7 +166,18 @@ async function launchPersistentContextWithTimeout(launchFn: () => Promise<Browse
   });
 }
 
-async function createBrowserContext(url: string, correlationId: string, botType: BotType = 'google'): Promise<Page> {
+export interface BrowserIdentityOptions {
+  identityMode?: 'DEDICATED_ACCOUNT' | 'GUEST_BEST_EFFORT' | 'BLOCKED_AUTH_REQUIRED';
+  storageState?: Record<string, unknown>;
+  userDataDir?: string;
+}
+
+async function createBrowserContext(
+  url: string,
+  correlationId: string,
+  botType: BotType = 'google',
+  identityOptions?: BrowserIdentityOptions
+): Promise<Page> {
   const size = { width: 1280, height: 720 };
   const browserWindowSize = { width: size.width, height: size.height + 80 };
 
@@ -209,44 +262,129 @@ async function createBrowserContext(url: string, correlationId: string, botType:
     }),
   };
 
+  const explicitUserDataDir = botType === 'google' ? identityOptions?.userDataDir?.trim() : undefined;
+  const fallbackUserDataDir =
+    botType === 'google' && !config.googleChromeCdpUrl
+      ? config.googleChromeUserDataDir?.trim()
+      : undefined;
+  const resolvedUserDataDir = explicitUserDataDir || fallbackUserDataDir;
+
+  if (resolvedUserDataDir) {
+    const lockKey = path.resolve(resolvedUserDataDir);
+    const shouldEnforceLock =
+      identityOptions?.identityMode === 'DEDICATED_ACCOUNT' || Boolean(resolvedUserDataDir);
+
+    if (shouldEnforceLock && activeProfileLocks.has(lockKey)) {
+      throw new Error(`CHROME_START_FAILURE: Profile directory already locked (${lockKey})`);
+    }
+    if (shouldEnforceLock) {
+      activeProfileLocks.add(lockKey);
+    }
+
+    console.log(`${getCorrelationIdLog(correlationId)} Launching Google bot with persistent Chrome profile`, {
+      userDataDir: lockKey,
+      identityMode: identityOptions?.identityMode || 'GUEST_BEST_EFFORT',
+    });
+
+    let context: BrowserContext | undefined;
+    try {
+      context = await launchPersistentContextWithTimeout(
+        async () => await chromium.launchPersistentContext(lockKey, {
+          ...contextOptions,
+          headless: false,
+          handleSIGINT: false,
+          handleSIGTERM: false,
+          handleSIGHUP: false,
+          args: [
+            ...browserArgs,
+            ...displayArgs,
+          ],
+          ignoreDefaultArgs,
+          executablePath: config.chromeExecutablePath,
+        }),
+        60000,
+        correlationId
+      );
+
+      let lockReleased = false;
+      const releaseLock = () => {
+        if (!lockReleased) {
+          lockReleased = true;
+          activeProfileLocks.delete(lockKey);
+        }
+      };
+      if (shouldEnforceLock) {
+        context.on('close', releaseLock);
+      }
+
+      await installWebRtcAudioIntercept(context);
+      const page = context.pages()[0] ?? await context.newPage();
+      await resizeBrowserWindow(page, browserWindowSize, correlationId);
+      await page.setViewportSize(size);
+      attachBrowserErrorHandlers(context.browser(), context, page, correlationId);
+
+      console.log(`${getCorrelationIdLog(correlationId)} Persistent browser launched successfully!`);
+
+      return page;
+    } catch (err) {
+      if (context) {
+        await context.close().catch(() => {});
+      }
+      if (shouldEnforceLock) {
+        activeProfileLocks.delete(lockKey);
+      }
+      throw formatBrowserError('CHROME_START_FAILURE', err);
+    }
+  }
+
   if (botType === 'google' && config.googleChromeCdpUrl) {
     console.log(`${getCorrelationIdLog(correlationId)} Connecting Google bot to external Chrome`, {
       cdpUrl: config.googleChromeCdpUrl,
     });
 
-    const browser = await launchBrowserWithTimeout(
-      async () => await chromium.connectOverCDP(config.googleChromeCdpUrl!),
-      60000,
-      correlationId
-    );
+    try {
+      const browser = await launchBrowserWithTimeout(
+        async () => await chromium.connectOverCDP(config.googleChromeCdpUrl!),
+        60000,
+        correlationId
+      );
 
-    const context = browser.contexts()[0] ?? await browser.newContext({
-      ...contextOptions,
-      ...(config.googleChromeStorageStatePath ? {
-        storageState: config.googleChromeStorageStatePath,
-      } : {}),
-    });
-    externalBrowserContexts.add(context);
+      const useDedicatedStorage =
+        identityOptions?.identityMode === 'DEDICATED_ACCOUNT' && Boolean(identityOptions?.storageState);
 
-    const page = await context.newPage();
-    await resizeBrowserWindow(page, browserWindowSize, correlationId);
-    await page.setViewportSize(size);
-    attachBrowserErrorHandlers(browser, context, page, correlationId);
+      console.log(`${getCorrelationIdLog(correlationId)} Creating isolated CDP context (mode=${identityOptions?.identityMode || 'GUEST_BEST_EFFORT'}, dedicatedCredentials=${useDedicatedStorage})`);
 
-    console.log(`${getCorrelationIdLog(correlationId)} External Chrome connected successfully!`);
+      const context = await browser.newContext({
+        ...contextOptions,
+        permissions: ['camera', 'microphone'],
+        ...(useDedicatedStorage ? {
+          storageState: identityOptions!.storageState as any,
+        } : {}),
+      });
+      await installWebRtcAudioIntercept(context);
+      externalBrowserContexts.add(context);
 
-    return page;
+      const page = await context.newPage();
+      await resizeBrowserWindow(page, browserWindowSize, correlationId);
+      await page.setViewportSize(size);
+      attachBrowserErrorHandlers(browser, context, page, correlationId);
+
+      console.log(`${getCorrelationIdLog(correlationId)} External Chrome connected successfully!`);
+
+      return page;
+    } catch (err) {
+      throw formatBrowserError('CDP_CONNECTION_FAILURE', err);
+    }
   }
 
-  if (botType === 'google' && config.googleChromeUserDataDir) {
-    console.log(`${getCorrelationIdLog(correlationId)} Launching Google bot with persistent Chrome profile`, {
-      userDataDir: config.googleChromeUserDataDir,
-    });
-
-    const context = await launchPersistentContextWithTimeout(
-      async () => await chromium.launchPersistentContext(config.googleChromeUserDataDir!, {
-        ...contextOptions,
+  try {
+    const browser = await launchBrowserWithTimeout(
+      async () => await chromium.launch({
         headless: false,
+        // Don't let Playwright install its own SIGTERM/SIGINT/SIGHUP handlers — they
+        // close the browser immediately when the node process receives a signal, which
+        // breaks our graceful shutdown (we want the in-flight recording to finish).
+        // The app explicitly calls browser.close() when the recording is done.
         handleSIGINT: false,
         handleSIGTERM: false,
         handleSIGHUP: false,
@@ -261,57 +399,34 @@ async function createBrowserContext(url: string, correlationId: string, botType:
       correlationId
     );
 
-    const page = context.pages()[0] ?? await context.newPage();
-    await resizeBrowserWindow(page, browserWindowSize, correlationId);
-    await page.setViewportSize(size);
-    attachBrowserErrorHandlers(context.browser(), context, page, correlationId);
+    const useDedicatedStorage =
+      botType === 'google' &&
+      identityOptions?.identityMode === 'DEDICATED_ACCOUNT' &&
+      Boolean(identityOptions?.storageState);
 
-    console.log(`${getCorrelationIdLog(correlationId)} Persistent browser launched successfully!`);
+    const context = await browser.newContext({
+      ...contextOptions,
+      ...(useDedicatedStorage ? {
+        storageState: identityOptions!.storageState as any,
+      } : {}),
+    });
+
+    // Grant permissions so Teams will play audio (Teams requires this unlike Google Meet)
+    if (botType !== 'google') {
+      await context.grantPermissions(['microphone', 'camera'], { origin: url });
+    }
+
+    const page = await context.newPage();
+
+    // Attach common error handlers
+    attachBrowserErrorHandlers(browser, context, page, correlationId);
+
+    console.log(`${getCorrelationIdLog(correlationId)} Browser launched successfully!`);
 
     return page;
+  } catch (err) {
+    throw formatBrowserError('CHROME_START_FAILURE', err);
   }
-
-  const browser = await launchBrowserWithTimeout(
-    async () => await chromium.launch({
-      headless: false,
-      // Don't let Playwright install its own SIGTERM/SIGINT/SIGHUP handlers — they
-      // close the browser immediately when the node process receives a signal, which
-      // breaks our graceful shutdown (we want the in-flight recording to finish).
-      // The app explicitly calls browser.close() when the recording is done.
-      handleSIGINT: false,
-      handleSIGTERM: false,
-      handleSIGHUP: false,
-      args: [
-        ...browserArgs,
-        ...displayArgs,
-      ],
-      ignoreDefaultArgs,
-      executablePath: config.chromeExecutablePath,
-    }),
-    60000,
-    correlationId
-  );
-
-  const context = await browser.newContext({
-    ...contextOptions,
-    ...(config.googleChromeStorageStatePath && botType === 'google' ? {
-      storageState: config.googleChromeStorageStatePath,
-    } : {}),
-  });
-
-  // Grant permissions so Teams will play audio (Teams requires this unlike Google Meet)
-  if (botType !== 'google') {
-    await context.grantPermissions(['microphone', 'camera'], { origin: url });
-  }
-
-  const page = await context.newPage();
-
-  // Attach common error handlers
-  attachBrowserErrorHandlers(browser, context, page, correlationId);
-
-  console.log(`${getCorrelationIdLog(correlationId)} Browser launched successfully!`);
-
-  return page;
 }
 
 export default createBrowserContext;

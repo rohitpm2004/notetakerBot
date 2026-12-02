@@ -20,8 +20,17 @@ const joinGoogleMeet = async (req: Request, res: Response) => {
     timezone,
     userId,
     eventId,
-    botId
-  }: MeetingJoinParams = req.body;
+    botId,
+    identityMode,
+    botIdentityId,
+    storageState,
+    userDataDir,
+  }: MeetingJoinParams & {
+    identityMode?: 'DEDICATED_ACCOUNT' | 'GUEST_BEST_EFFORT' | 'BLOCKED_AUTH_REQUIRED';
+    botIdentityId?: string;
+    storageState?: Record<string, unknown>;
+    userDataDir?: string;
+  } = req.body;
 
   // Validate required fields
   if (!bearerToken || !url || !name || !teamId || !timezone || !userId) {
@@ -65,7 +74,7 @@ const joinGoogleMeet = async (req: Request, res: Response) => {
 
       // Create and join the meeting
       const bot = new GoogleMeetBot(logger, correlationId);
-      await bot.join({ url, name, bearerToken, teamId, timezone, userId, eventId, botId, uploader });
+      await bot.join({ url, name, bearerToken, teamId, timezone, userId, eventId, botId, uploader, identityMode, botIdentityId, storageState, userDataDir });
     }, logger, 0, (error) => notifyMeetingJoinFailure({
       bearerToken,
       url,
@@ -125,6 +134,32 @@ const joinGoogleMeet = async (req: Request, res: Response) => {
   }
 };
 
+const stopGoogleMeet = async (req: Request, res: Response) => {
+  const { botId } = req.body;
+  const logger = loggerFactory('stop', 'google');
+  logger.info(`Received stop request for botId=${botId}`);
+
+  const bot: GoogleMeetBot | undefined =
+    botId && GoogleMeetBot.activeBots.has(botId)
+      ? GoogleMeetBot.activeBots.get(botId)
+      : undefined;
+
+  if (bot) {
+    await bot.stop();
+    return res.json({
+      success: true,
+      message: `Bot ${botId || 'active'} signaled to leave meeting and finalize recording.`
+    });
+  }
+
+  return res.json({
+    success: true,
+    message: 'No active Google Meet bot found or already finished.'
+  });
+};
+
 router.post('/join', joinGoogleMeet);
+router.post('/stop', stopGoogleMeet);
+router.post('/leave', stopGoogleMeet);
 
 export default router;

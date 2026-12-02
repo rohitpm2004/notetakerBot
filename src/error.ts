@@ -43,10 +43,11 @@ export class UnsupportedMeetingError extends KnownError {
   public googleMeetPageStatus: 'SIGN_IN_PAGE' | 'GOOGLE_MEET_PAGE' | 'UNSUPPORTED_PAGE' | null;
 
   constructor(message: string, googleMeetPageStatus: 'SIGN_IN_PAGE' | 'GOOGLE_MEET_PAGE' | 'UNSUPPORTED_PAGE' | null) {
+    // Do not retry blocked/sign-in-required guest entries indefinitely
     super(
       message,
-      googleMeetPageStatus ? ['GOOGLE_MEET_PAGE', 'UNSUPPORTED_PAGE'].includes(googleMeetPageStatus) : false,
-      2
+      false,
+      0
     );
     this.googleMeetPageStatus = googleMeetPageStatus;
   }

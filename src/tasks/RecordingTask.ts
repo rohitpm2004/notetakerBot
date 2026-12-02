@@ -66,28 +66,153 @@ export class RecordingTask extends Task<null, void> {
             return;
           }
 
-          const stream: MediaStream = await (navigator.mediaDevices as any).getDisplayMedia({
-            video: true,
-            audio: {
-              autoGainControl: false,
-              channels: 2,
-              channelCount: 2,
-              echoCancellation: false,
-              noiseSuppression: false,
-            },
-            preferCurrentTab: true,
-          });
+          let stream: MediaStream;
+          try {
+            // Primary: tab-targeted capture with standard audio enabled for Chrome CDP loopback
+            stream = await (navigator.mediaDevices as any).getDisplayMedia({
+              video: { displaySurface: 'browser' },
+              audio: true,
+              preferCurrentTab: true,
+              selfBrowserSurface: 'include',
+              systemAudio: 'include',
+            });
+          } catch (e1) {
+            console.warn('Primary tab capture failed, trying fallback options...', e1);
+            try {
+              stream = await (navigator.mediaDevices as any).getDisplayMedia({
+                video: { displaySurface: 'browser' },
+                audio: {
+                  autoGainControl: false,
+                  echoCancellation: false,
+                  noiseSuppression: false,
+                },
+                preferCurrentTab: true,
+                selfBrowserSurface: 'include',
+                systemAudio: 'include',
+              });
+            } catch (e2) {
+              console.warn('Second tab capture failed, trying plain video/audio...', e2);
+              try {
+                stream = await (navigator.mediaDevices as any).getDisplayMedia({
+                  video: true,
+                  audio: true,
+                  preferCurrentTab: true,
+                });
+              } catch (e3) {
+                console.warn('Third getDisplayMedia failed, falling back to video only...', e3);
+                stream = await (navigator.mediaDevices as any).getDisplayMedia({
+                  video: { displaySurface: 'browser' },
+                  audio: false,
+                  preferCurrentTab: true,
+                });
+              }
+            }
+          }
 
           const selectedMimeType = mimeTypes.find((mimeType) => MediaRecorder.isTypeSupported(mimeType));
           if (!selectedMimeType) {
             throw new Error(`MediaRecorder does not support requested codecs: ${mimeTypes.join(', ')}`);
           }
 
+          // Diagnose initial stream tracks
+          const videoTracks = stream.getVideoTracks();
+          const audioTracks = stream.getAudioTracks();
+          console.log(`[AUDIO-PROBE] Video tracks count: ${videoTracks.length}, Audio tracks count: ${audioTracks.length}`);
+          if (audioTracks.length > 0) {
+            console.log(`[AUDIO-PROBE] Audio track label: "${audioTracks[0].label}", readyState: ${audioTracks[0].readyState}, muted: ${audioTracks[0].muted}`);
+          }
+
+          // Build Web Audio pipeline to mix tab audio + DOM participant <audio> elements
+          let recordedStream = stream;
+          let audioContext: AudioContext | null = null;
+          let analyserNode: AnalyserNode | null = null;
+          let audioObserver: MutationObserver | null = null;
+
+          try {
+            const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+            if (AudioCtx) {
+              audioContext = new AudioCtx();
+              if (audioContext.state === 'suspended') {
+                await audioContext.resume().catch(() => {});
+              }
+              const destination = audioContext.createMediaStreamDestination();
+              analyserNode = audioContext.createAnalyser();
+              analyserNode.fftSize = 512;
+
+              // Connect display stream audio track if available
+              if (audioTracks.length > 0) {
+                try {
+                  const source = audioContext.createMediaStreamSource(new MediaStream([audioTracks[0]]));
+                  source.connect(destination);
+                  source.connect(analyserNode);
+                } catch (e) {
+                  console.warn('[AUDIO-PROBE] Could not connect display audio track to mixer:', e);
+                }
+              }
+
+              // Hook existing and dynamic DOM participant <audio> elements
+              const hookedElements = new WeakSet<HTMLMediaElement>();
+              const hookAudioElement = (el: HTMLMediaElement) => {
+                if (hookedElements.has(el)) return;
+                try {
+                  hookedElements.add(el);
+                  const elSource = audioContext!.createMediaElementSource(el);
+                  elSource.connect(destination);
+                  elSource.connect(analyserNode!);
+                  elSource.connect(audioContext!.destination);
+                  console.log('[AUDIO-PROBE] Connected participant <audio> element into recording mixer');
+                } catch (e) {
+                  console.warn('[AUDIO-PROBE] Could not hook <audio> element into AudioContext:', e);
+                }
+              };
+
+              document.querySelectorAll('audio').forEach((el) => hookAudioElement(el as HTMLMediaElement));
+
+              audioObserver = new MutationObserver((mutations) => {
+                for (const m of mutations) {
+                  m.addedNodes.forEach((node) => {
+                    if (node instanceof HTMLMediaElement && node.tagName.toLowerCase() === 'audio') {
+                      hookAudioElement(node);
+                    } else if (node instanceof HTMLElement) {
+                      node.querySelectorAll('audio').forEach((el) => hookAudioElement(el as HTMLMediaElement));
+                    }
+                  });
+                }
+              });
+              audioObserver.observe(document.body, { childList: true, subtree: true });
+
+              const mixedAudioTracks = destination.stream.getAudioTracks();
+              if (mixedAudioTracks.length > 0 && videoTracks.length > 0) {
+                recordedStream = new MediaStream([videoTracks[0], mixedAudioTracks[0]]);
+                console.log('[AUDIO-PROBE] Using mixed MediaStream destination with active audio channel');
+              }
+            }
+          } catch (ctxErr) {
+            console.warn('[AUDIO-PROBE] AudioContext setup skipped, using raw stream:', ctxErr);
+          }
+
           console.log(`Media Recorder will use ${selectedMimeType} codecs...`);
-          const mediaRecorder = new MediaRecorder(stream, { mimeType: selectedMimeType });
+          const mediaRecorder = new MediaRecorder(recordedStream, { mimeType: selectedMimeType });
           console.log(`Media Recorder actual mime type: ${mediaRecorder.mimeType}`);
           let chunkUploadChain: Promise<void> = Promise.resolve();
           let isStoppingRecording = false;
+
+          // Periodically sample RMS amplitude for audio signal telemetry
+          const rmsProbeInterval = setInterval(() => {
+            if (analyserNode) {
+              const data = new Float32Array(analyserNode.fftSize);
+              analyserNode.getFloatTimeDomainData(data);
+              let sum = 0;
+              for (let i = 0; i < data.length; i++) {
+                sum += data[i] * data[i];
+              }
+              const rms = Math.sqrt(sum / data.length);
+              const rmsDb = rms > 0.000001 ? Math.round(20 * Math.log10(rms)) : -99;
+              if (rmsDb > -65) {
+                console.log(`[AUDIO-PROBE] Active speech/sound signal detected: ${rmsDb} dB`);
+              }
+            }
+          }, 5000);
 
           mediaRecorder.ondataavailable = (event: BlobEvent) => {
             if (!event.data.size) {
@@ -132,7 +257,16 @@ export class RecordingTask extends Task<null, void> {
             } catch (error) {
               console.error('Error stopping recorder or flushing final chunks:', error);
             } finally {
+              clearInterval(rmsProbeInterval);
+              if (audioObserver) audioObserver.disconnect();
+              if (audioContext && audioContext.state !== 'closed') {
+                audioContext.close().catch(() => {});
+              }
+
               stream.getTracks().forEach((track) => track.stop());
+              if (recordedStream !== stream) {
+                recordedStream.getTracks().forEach((track) => track.stop());
+              }
 
               // Cleanup recording timer
               clearTimeout(timeoutId);

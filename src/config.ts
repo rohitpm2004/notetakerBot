@@ -19,15 +19,17 @@ export const NODE_ENV: Environment = ENVIRONMENTS.includes(
 
 console.log('NODE_ENV', process.env.NODE_ENV);
 
-const requiredSettings = [
-  'GCP_DEFAULT_REGION',
-  'GCP_MISC_BUCKET',
-];
-const missingSettings = requiredSettings.filter((s) => !process.env[s]);
-if (missingSettings.length > 0) {
-  missingSettings.forEach((ms) =>
-    console.error(`ENV settings ${ms} is missing.`)
-  );
+if (process.env.UPLOADER_TYPE === 'screenapp') {
+  const requiredSettings = [
+    'GCP_DEFAULT_REGION',
+    'GCP_MISC_BUCKET',
+  ];
+  const missingSettings = requiredSettings.filter((s) => !process.env[s]);
+  if (missingSettings.length > 0) {
+    missingSettings.forEach((ms) =>
+      console.error(`ENV settings ${ms} is missing.`)
+    );
+  }
 }
 
 const constructRedisUri = () => {
@@ -65,7 +67,20 @@ export default {
   // Unset MAX_RECORDING_DURATION_MINUTES to use default upper limit on duration
   maxRecordingDuration: process.env.MAX_RECORDING_DURATION_MINUTES ?
     Number(process.env.MAX_RECORDING_DURATION_MINUTES) :
-    180, // There's an upper limit on meeting duration 3 hours
+    480, // 8-hour default upper limit to support 5+ hour meetings
+  emptyGracePeriodSeconds: process.env.MEETING_EMPTY_GRACE_PERIOD_SECONDS ?
+    Number(process.env.MEETING_EMPTY_GRACE_PERIOD_SECONDS) :
+    300, // 5-minute empty-room grace period
+  admissionTimeoutMinutes: process.env.MEETING_ADMISSION_TIMEOUT_MINUTES ?
+    Number(process.env.MEETING_ADMISSION_TIMEOUT_MINUTES) :
+    15,
+  joinRetryLimit: process.env.MEETING_JOIN_RETRY_LIMIT ?
+    Number(process.env.MEETING_JOIN_RETRY_LIMIT) :
+    3,
+  joinRetryDelaySeconds: process.env.MEETING_JOIN_RETRY_DELAY_SECONDS ?
+    Number(process.env.MEETING_JOIN_RETRY_DELAY_SECONDS) :
+    20,
+  reconnectEnabled: process.env.MEETING_RECONNECT_ENABLED !== 'false',
   chromeExecutablePath: process.env.CHROME_PATH || '/usr/bin/google-chrome', // We use Google Chrome with Playwright for recording
   googleChromeCdpUrl: process.env.GOOGLE_CHROME_CDP_URL,
   googleChromeUserDataDir: process.env.GOOGLE_CHROME_USER_DATA_DIR,
@@ -75,9 +90,12 @@ export default {
     10,
   inactivityLimit: process.env.MEETING_INACTIVITY_MINUTES ? Number(process.env.MEETING_INACTIVITY_MINUTES) : 1,
   activateInactivityDetectionAfter: process.env.INACTIVITY_DETECTION_START_DELAY_MINUTES ? Number(process.env.INACTIVITY_DETECTION_START_DELAY_MINUTES) :  1,
-  loneParticipantExitDelaySeconds: process.env.LONE_PARTICIPANT_EXIT_DELAY_SECONDS ? Number(process.env.LONE_PARTICIPANT_EXIT_DELAY_SECONDS) : 10,
+  loneParticipantExitDelaySeconds: process.env.LONE_PARTICIPANT_EXIT_DELAY_SECONDS ?
+    Number(process.env.LONE_PARTICIPANT_EXIT_DELAY_SECONDS) :
+    (process.env.MEETING_EMPTY_GRACE_PERIOD_SECONDS ? Number(process.env.MEETING_EMPTY_GRACE_PERIOD_SECONDS) : 300), // 5-minute participant grace period
   serviceKey: process.env.SCREENAPP_BACKEND_SERVICE_API_KEY,
   joinWaitTime: process.env.JOIN_WAIT_TIME_MINUTES ? Number(process.env.JOIN_WAIT_TIME_MINUTES) : 10,
+  guestAdmissionTimeoutSeconds: Number(process.env.GUEST_ADMISSION_TIMEOUT_SECONDS || (process.env.JOIN_WAIT_TIME_MINUTES ? Number(process.env.JOIN_WAIT_TIME_MINUTES) * 60 : 600)),
   // Number of retries for transient errors (not applied to WaitingAtLobbyRetryError)
   retryCount: process.env.RETRY_COUNT ? Number(process.env.RETRY_COUNT) : 2,
   teamsPrewarmEnabled: process.env.TEAMS_PREWARM_ENABLED === 'true',
