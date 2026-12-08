@@ -92,6 +92,12 @@ const timingSafeEqualString = (a: string, b: string): boolean => {
 export const requireBotServiceAuth = (req: Request, res: Response, next: NextFunction) => {
   const serviceKey = config.serviceKey;
   if (!serviceKey) {
+    if (NODE_ENV === 'production') {
+      return res.status(503).json({
+        success: false,
+        error: 'Bot service authentication key is not configured in production.',
+      });
+    }
     return next();
   }
 

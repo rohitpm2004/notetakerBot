@@ -7,13 +7,14 @@ import DiskUploader from '../middleware/disk-uploader';
 import { getRecordingNamePrefix } from '../util/recordingName';
 import { encodeFileNameSafebase64 } from '../util/strings';
 import { MeetingJoinParams, notifyMeetingJoinFailure } from './common';
+import config from '../config';
 import { globalJobStore } from '../lib/globalJobStore';
 
 const router = express.Router();
 
 const joinMicrosoftTeams = async (req: Request, res: Response) => {
   const {
-    bearerToken,
+    bearerToken: rawBearerToken,
     url,
     name,
     teamId,
@@ -21,13 +22,14 @@ const joinMicrosoftTeams = async (req: Request, res: Response) => {
     userId,
     eventId,
     botId
-  }: MeetingJoinParams = req.body;
+  }: MeetingJoinParams & { bearerToken?: string } = req.body;
 
-  // Validate required fields
-  if (!bearerToken || !url || !name || !teamId || !timezone || !userId) {
+  const bearerToken = rawBearerToken || config.serviceKey || '';
+
+  if (!url || !name || !teamId || !timezone || !userId) {
     return res.status(400).json({
       success: false,
-      error: 'Missing required fields: bearerToken, url, name, teamId, timezone, userId'
+      error: 'Missing required fields: url, name, teamId, timezone, userId'
     });
   }
 

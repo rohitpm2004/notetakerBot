@@ -1,6 +1,7 @@
 // Ensure global Web Crypto API is available (needed by Azure SDK, polyfill for older Node versions)
 import './shims/crypto-polyfill';
 import http from 'http';
+import os from 'os';
 import app, { redisConsumerService, setGracefulShutdown } from './app';
 import { globalJobStore } from './lib/globalJobStore';
 import messageBroker from './connect/messageBroker';
@@ -9,12 +10,63 @@ import { isPodMarkedForDeletion } from './util/k8sLifecycle';
 import { loggerFactory } from './util/logger';
 
 const port = 3000;
+let workerHeartbeatTimer: NodeJS.Timeout | null = null;
+
+function resolveWorkerEndpoint(listenPort: number): string {
+  if (config.workerEndpointUrl) return config.workerEndpointUrl.replace(/\/+$/, '');
+  const nets = os.networkInterfaces();
+  for (const ifaces of Object.values(nets)) {
+    for (const iface of ifaces || []) {
+      if (iface.family === 'IPv4' && !iface.internal) {
+        return `http://${iface.address}:${listenPort}`;
+      }
+    }
+  }
+  return `http://${os.hostname()}:${listenPort}`;
+}
+
+async function postWorkerLifecycle(pathName: string, body: Record<string, unknown>): Promise<void> {
+  if (!config.controlPlaneUrl) return;
+  try {
+    await fetch(`${config.controlPlaneUrl}${pathName}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(config.serviceKey ? { 'x-sa-api-key': config.serviceKey } : {}),
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(4000),
+    });
+  } catch {
+    // Control plane may still be booting; next periodic heartbeat retries cleanly
+  }
+}
 
 // Create Express server
 const server = http.createServer(app);
 
 server.listen(port, () => {
   console.log(`Server is running on http://localhost:${port}`);
+  if (config.controlPlaneUrl) {
+    if (process.env.WORKER_SKIP_SELF_REGISTER !== 'true') {
+      const endpointUrl = resolveWorkerEndpoint(port);
+      void postWorkerLifecycle('/api/workers/register', {
+        workerId: config.workerId,
+        endpointUrl,
+        maxCapacity: 1,
+        metadata: { selfRegistered: true, hostname: os.hostname() },
+      });
+    }
+    workerHeartbeatTimer = setInterval(() => {
+      const busy = globalJobStore.isBusy();
+      void postWorkerLifecycle('/api/workers/heartbeat', {
+        workerId: config.workerId,
+        status: busy ? 'BUSY' : 'IDLE',
+        capacity: busy ? 0 : 1,
+      });
+    }, config.workerHeartbeatIntervalMs);
+    workerHeartbeatTimer.unref();
+  }
 });
 
 // Detect the "SIGTERM lost during ContainerCreating" race: if K8s marked us for deletion
@@ -57,8 +109,18 @@ const initiateGracefulShutdown = async () => {
     // Request shutdown on the job store (prevents new jobs from being accepted)
     globalJobStore.requestShutdown();
 
-    // Wait for ongoing tasks to complete (no timeout - wait indefinitely)
+    // Wait for ongoing tasks & uploads to complete before marking offline
     await globalJobStore.waitForCompletion();
+
+    if (workerHeartbeatTimer) {
+      clearInterval(workerHeartbeatTimer);
+      workerHeartbeatTimer = null;
+    }
+    await postWorkerLifecycle('/api/workers/heartbeat', {
+      workerId: config.workerId,
+      status: 'OFFLINE',
+      capacity: 0,
+    });
 
     // Now proceed with application shutdown
     gracefulShutdownApp();

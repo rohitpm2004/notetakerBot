@@ -27,15 +27,18 @@ for i in $(seq 1 10); do
 done
 
 if command -v pulseaudio >/dev/null 2>&1; then
-  pulseaudio -D --exit-idle-time=-1 --disallow-exit --log-target=stderr 2>/dev/null || true
+  pulseaudio --kill >/dev/null 2>&1 || true
+  rm -rf /run/user/1001/pulse /tmp/pulse-* "${HOME}/.config/pulse"/*.pid
+  pulseaudio -D --exit-idle-time=-1 --disallow-exit --log-target=stderr
   sleep 0.5
   export PULSE_SERVER=unix:/run/user/1001/pulse/native
+  pactl info >/dev/null
   pactl unload-module module-suspend-on-idle 2>/dev/null || true
-  pactl load-module module-null-sink sink_name=virtual_output sink_properties=device.description="Virtual_Output" 2>/dev/null || true
-  pactl load-module module-virtual-source source_name=virtual_source master=virtual_output.monitor 2>/dev/null || true
-  pactl load-module module-native-protocol-tcp auth-anonymous=1 port=4713 2>/dev/null || true
-  pactl set-default-sink virtual_output 2>/dev/null || true
-  pactl set-default-source virtual_source 2>/dev/null || true
+  pactl load-module module-null-sink sink_name=virtual_output sink_properties=device.description="Virtual_Output"
+  pactl load-module module-virtual-source source_name=virtual_source master=virtual_output.monitor
+  pactl load-module module-native-protocol-tcp auth-anonymous=1 port=4713
+  pactl set-default-sink virtual_output
+  pactl set-default-source virtual_source
 fi
 
 cat >/tmp/chrome-cdp-nginx.conf <<EOF
@@ -101,7 +104,6 @@ google-chrome-stable \
   --allow-http-screen-capture \
   --auto-select-desktop-capture-source="Entire screen" \
   --autoplay-policy=no-user-gesture-required \
-  --use-fake-ui-for-media-stream \
   --no-first-run \
   --no-default-browser-check \
   --disable-dev-shm-usage \

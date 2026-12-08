@@ -871,7 +871,9 @@ class DiskUploader implements IUploader {
           ...form.getHeaders(),
           ...(config.serviceKey ? { 'x-sa-api-key': config.serviceKey } : {}),
         },
-        timeout: 60000,
+        maxBodyLength: Infinity,
+        maxContentLength: Infinity,
+        timeout: 180000,
       });
       this._logger.info('[LOCAL-STORAGE] Successfully posted recording to host backend for transcription & MoM!');
       this.lastUploadedBlobUrl = destFile;

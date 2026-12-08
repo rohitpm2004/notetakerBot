@@ -337,7 +337,14 @@ async function createBrowserContext(
     }
   }
 
-  if (botType === 'google' && config.googleChromeCdpUrl) {
+  const isGuestGoogleMode = botType === 'google' && identityOptions?.identityMode !== 'DEDICATED_ACCOUNT';
+  const useDedicatedStorage =
+    botType === 'google' &&
+    identityOptions?.identityMode === 'DEDICATED_ACCOUNT' &&
+    Boolean(identityOptions?.storageState);
+  const resolvedStorageState = useDedicatedStorage ? (identityOptions!.storageState as any) : undefined;
+
+  if (botType === 'google' && config.googleChromeCdpUrl && !(isGuestGoogleMode && config.googleGuestProxyUrl)) {
     console.log(`${getCorrelationIdLog(correlationId)} Connecting Google bot to external Chrome`, {
       cdpUrl: config.googleChromeCdpUrl,
     });
@@ -349,17 +356,14 @@ async function createBrowserContext(
         correlationId
       );
 
-      const useDedicatedStorage =
-        identityOptions?.identityMode === 'DEDICATED_ACCOUNT' && Boolean(identityOptions?.storageState);
-
-      console.log(`${getCorrelationIdLog(correlationId)} Creating isolated CDP context (mode=${identityOptions?.identityMode || 'GUEST_BEST_EFFORT'}, dedicatedCredentials=${useDedicatedStorage})`);
+      console.log(
+        `${getCorrelationIdLog(correlationId)} Creating isolated CDP context (mode=${identityOptions?.identityMode || 'GUEST_BEST_EFFORT'}, dedicatedCredentials=${useDedicatedStorage})`
+      );
 
       const context = await browser.newContext({
         ...contextOptions,
         permissions: ['camera', 'microphone'],
-        ...(useDedicatedStorage ? {
-          storageState: identityOptions!.storageState as any,
-        } : {}),
+        ...(resolvedStorageState ? { storageState: resolvedStorageState } : {}),
       });
       await installWebRtcAudioIntercept(context);
       externalBrowserContexts.add(context);
@@ -394,21 +398,18 @@ async function createBrowserContext(
         ],
         ignoreDefaultArgs,
         executablePath: config.chromeExecutablePath,
+        ...(isGuestGoogleMode && config.googleGuestProxyUrl
+          ? { proxy: { server: config.googleGuestProxyUrl } }
+          : {}),
       }),
       60000,
       correlationId
     );
 
-    const useDedicatedStorage =
-      botType === 'google' &&
-      identityOptions?.identityMode === 'DEDICATED_ACCOUNT' &&
-      Boolean(identityOptions?.storageState);
-
     const context = await browser.newContext({
       ...contextOptions,
-      ...(useDedicatedStorage ? {
-        storageState: identityOptions!.storageState as any,
-      } : {}),
+      ...(botType === 'google' ? { permissions: ['camera', 'microphone'] } : {}),
+      ...(resolvedStorageState ? { storageState: resolvedStorageState } : {}),
     });
 
     // Grant permissions so Teams will play audio (Teams requires this unlike Google Meet)

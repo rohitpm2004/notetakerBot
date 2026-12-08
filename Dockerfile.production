@@ -85,6 +85,10 @@ RUN mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 RUN mkdir -p /usr/src/app/dist/_tempvideo \
     && chmod -R 777 /usr/src/app/dist/_tempvideo
 
+# Ensure writable runtime directories exist even when excluded by .dockerignore
+RUN mkdir -p /usr/src/app/assets/recordings /usr/src/app/assets/screenshots /usr/src/app/debug-videos /usr/src/app/.chrome \
+    && chown -R nodejs:nodejs /usr/src/app/assets /usr/src/app/debug-videos /usr/src/app/.chrome
+
 # Create PulseAudio directories for non-root user
 RUN mkdir -p /run/user/1001 \
     && chown -R nodejs:nodejs /run/user/1001 \

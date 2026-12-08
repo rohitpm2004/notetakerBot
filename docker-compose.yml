@@ -20,6 +20,9 @@ services:
   meeting-bot:
     platform: linux/amd64
     restart: unless-stopped
+    user: "0:0"
+    entrypoint: []
+    image: sampark-meeting-bot:latest
     build:
       context: .
       dockerfile: Dockerfile.development
@@ -41,6 +44,8 @@ services:
       # back to the in-container browser. See README.md (Usage → Join a Google Meet).
       - GOOGLE_CHROME_CDP_URL=${GOOGLE_CHROME_CDP_URL-http://chrome-cdp:9223}
       - AUTH_BASE_URL_V2=http://host.docker.internal:5000/v2
+      - WORKER_ID=worker-1
+      - WORKER_ENDPOINT_URL=http://localhost:3001
     ports:
       - "3001:3000"
     # Local dev only: one stable name for "the machine running Docker", so the
@@ -74,7 +79,7 @@ services:
   chrome-cdp:
     platform: linux/amd64
     restart: unless-stopped
-    image: bot-engine-chrome-cdp
+    image: sampark-chrome-cdp:latest
     build:
       context: .
       dockerfile: Dockerfile.chrome-cdp
@@ -82,7 +87,7 @@ services:
     expose:
       - "9223"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9223/json/version"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9223/json/version >/dev/null && PULSE_SERVER=tcp:127.0.0.1:4713 pactl info >/dev/null"]
       interval: 5s
       timeout: 3s
       retries: 20
@@ -91,7 +96,9 @@ services:
   meeting-bot-2:
     platform: linux/amd64
     restart: unless-stopped
-    image: bot-engine-meeting-bot
+    user: "0:0"
+    entrypoint: []
+    image: sampark-meeting-bot:latest
     build:
       context: .
       dockerfile: Dockerfile.development
@@ -102,6 +109,8 @@ services:
       - REDIS_HOST=${REDIS_HOST:-redis}
       - GOOGLE_CHROME_CDP_URL=http://chrome-cdp-2:9223
       - AUTH_BASE_URL_V2=http://host.docker.internal:5000/v2
+      - WORKER_ID=worker-2
+      - WORKER_ENDPOINT_URL=http://localhost:3002
     ports:
       - "3002:3000"
     extra_hosts:
@@ -124,7 +133,7 @@ services:
   chrome-cdp-2:
     platform: linux/amd64
     restart: unless-stopped
-    image: bot-engine-chrome-cdp
+    image: sampark-chrome-cdp:latest
     build:
       context: .
       dockerfile: Dockerfile.chrome-cdp
@@ -132,7 +141,7 @@ services:
     expose:
       - "9223"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9223/json/version"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9223/json/version >/dev/null && PULSE_SERVER=tcp:127.0.0.1:4713 pactl info >/dev/null"]
       interval: 5s
       timeout: 3s
       retries: 20

@@ -1,6 +1,16 @@
 import dotenv from 'dotenv';
+import os from 'os';
 import { UploaderType } from './types';
 dotenv.config();
+
+function deriveOrigin(rawUrl?: string): string | undefined {
+  if (!rawUrl) return undefined;
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return undefined;
+  }
+}
 
 const ENVIRONMENTS = [
   'production',
@@ -85,6 +95,7 @@ export default {
   googleChromeCdpUrl: process.env.GOOGLE_CHROME_CDP_URL,
   googleChromeUserDataDir: process.env.GOOGLE_CHROME_USER_DATA_DIR,
   googleChromeStorageStatePath: process.env.GOOGLE_CHROME_STORAGE_STATE_PATH,
+  googleGuestProxyUrl: process.env.GUEST_PROXY_URL,
   googleAnonymousJoinRequestAttempts: process.env.GOOGLE_ANONYMOUS_JOIN_REQUEST_ATTEMPTS ?
     Number(process.env.GOOGLE_ANONYMOUS_JOIN_REQUEST_ATTEMPTS) :
     10,
@@ -93,7 +104,7 @@ export default {
   loneParticipantExitDelaySeconds: process.env.LONE_PARTICIPANT_EXIT_DELAY_SECONDS ?
     Number(process.env.LONE_PARTICIPANT_EXIT_DELAY_SECONDS) :
     (process.env.MEETING_EMPTY_GRACE_PERIOD_SECONDS ? Number(process.env.MEETING_EMPTY_GRACE_PERIOD_SECONDS) : 300), // 5-minute participant grace period
-  serviceKey: process.env.SCREENAPP_BACKEND_SERVICE_API_KEY,
+  serviceKey: process.env.SCREENAPP_BACKEND_SERVICE_API_KEY || process.env.BOT_SERVICE_KEY,
   joinWaitTime: process.env.JOIN_WAIT_TIME_MINUTES ? Number(process.env.JOIN_WAIT_TIME_MINUTES) : 10,
   guestAdmissionTimeoutSeconds: Number(process.env.GUEST_ADMISSION_TIMEOUT_SECONDS || (process.env.JOIN_WAIT_TIME_MINUTES ? Number(process.env.JOIN_WAIT_TIME_MINUTES) * 60 : 600)),
   // Number of retries for transient errors (not applied to WaitingAtLobbyRetryError)
@@ -146,4 +157,10 @@ export default {
     uploadConcurrency: process.env.AZURE_UPLOAD_CONCURRENCY ? Number(process.env.AZURE_UPLOAD_CONCURRENCY) : 4,
   },
   uploaderType: process.env.UPLOADER_TYPE ? (process.env.UPLOADER_TYPE as UploaderType) : 's3' as UploaderType,
+  workerId: process.env.WORKER_ID || os.hostname(),
+  workerEndpointUrl: process.env.WORKER_ENDPOINT_URL,
+  controlPlaneUrl:
+    process.env.CONTROL_PLANE_PUBLIC_URL?.replace(/\/+$/, '') ||
+    deriveOrigin(process.env.NOTIFY_WEBHOOK_URL),
+  workerHeartbeatIntervalMs: Math.max(5000, Number(process.env.WORKER_HEARTBEAT_INTERVAL_MS || 15000)),
 };

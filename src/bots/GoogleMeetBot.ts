@@ -23,10 +23,64 @@ export class GoogleMeetBot extends MeetBotBase {
   private _correlationId: string;
   public static activeBots: Map<string, GoogleMeetBot> = new Map();
   private currentWaitingPromise: WaitPromise | null = null;
+  private abortLobbyWait: (() => void) | null = null;
+  private stopRequested = false;
   public botId?: string;
   private capturedCaptions: string[] = [];
   private consoleErrors: string[] = [];
   private latestDiagnostics: Record<string, unknown> | undefined;
+
+  private async runWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        promise.catch(() => undefined),
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async fillGuestNameInput(selector: string, displayName: string): Promise<boolean> {
+    if (!this.page || this.page.isClosed()) return false;
+    try {
+      const nameInput = this.page.locator(selector).first();
+      if (!(await nameInput.isVisible({ timeout: 2500 }).catch(() => false))) {
+        return false;
+      }
+      await nameInput.click({ timeout: 2000 }).catch(() => nameInput.click({ force: true }));
+      await nameInput.fill('').catch(() => {});
+      await nameInput.pressSequentially(displayName, { delay: 55 });
+      const value = await nameInput.inputValue().catch(() => '');
+      this._logger.info('Guest name typed interactively:', { success: value.trim().length > 0, value });
+      return value.trim().length > 0;
+    } catch (err) {
+      this._logger.warn('Failed interactive guest name entry', { error: err });
+      return false;
+    }
+  }
+
+  private async closeBrowserSafely(reason: string): Promise<void> {
+    const context = this.page?.context();
+    if (!context) return;
+    const browser = context.browser();
+    if (isExternalBrowserContext(context)) {
+      if (this.page && !this.page.isClosed()) {
+        await this.runWithTimeout(this.page.close(), 4000);
+      }
+      await this.runWithTimeout(context.close(), 4000);
+      this._logger.info(`External browser page and context closed (${reason})`);
+    } else if (browser?.isConnected()) {
+      await this.runWithTimeout(browser.close(), 5000);
+      this._logger.info(`Browser closed (${reason})`);
+    } else {
+      await this.runWithTimeout(context.close(), 4000);
+      this._logger.info(`Browser context closed (${reason})`);
+    }
+  }
 
   constructor(logger: Logger, correlationId: string) {
     super();
@@ -105,30 +159,33 @@ export class GoogleMeetBot extends MeetBotBase {
     let audioOutputCount = 0;
 
     try {
-      if (this.page && !this.page.isClosed()) {
+      if (this.page && !this.page.isClosed() && !this.stopRequested) {
         const ctxBrowser = this.page.context().browser();
         if (ctxBrowser) {
           browserVersion = ctxBrowser.version() || browserVersion;
         }
 
-        const pageInfo = await this.page.evaluate(async () => {
-          const ua = navigator.userAgent || 'unknown';
-          const platform = navigator.platform || 'unknown';
-          let videoinput = 0;
-          let audioinput = 0;
-          let audiooutput = 0;
-          try {
-            if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === 'function') {
-              const devices = await navigator.mediaDevices.enumerateDevices();
-              for (const device of devices) {
-                if (device.kind === 'videoinput') videoinput += 1;
-                else if (device.kind === 'audioinput') audioinput += 1;
-                else if (device.kind === 'audiooutput') audiooutput += 1;
+        const pageInfo = await this.runWithTimeout(
+          this.page.evaluate(async () => {
+            const ua = navigator.userAgent || 'unknown';
+            const platform = navigator.platform || 'unknown';
+            let videoinput = 0;
+            let audioinput = 0;
+            let audiooutput = 0;
+            try {
+              if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === 'function') {
+                const devices = await navigator.mediaDevices.enumerateDevices();
+                for (const device of devices) {
+                  if (device.kind === 'videoinput') videoinput += 1;
+                  else if (device.kind === 'audioinput') audioinput += 1;
+                  else if (device.kind === 'audiooutput') audiooutput += 1;
+                }
               }
-            }
-          } catch {}
-          return { ua, platform, videoinput, audioinput, audiooutput };
-        }).catch(() => null);
+            } catch {}
+            return { ua, platform, videoinput, audioinput, audiooutput };
+          }),
+          2000
+        );
 
         if (pageInfo) {
           userAgent = pageInfo.ua;
@@ -185,20 +242,43 @@ export class GoogleMeetBot extends MeetBotBase {
 
   public async stop(): Promise<boolean> {
     this._logger.info(`Explicit stop requested for bot ${this.botId}`);
+    this.stopRequested = true;
     try {
+      this.abortLobbyWait?.();
+
       if (this.page && !this.page.isClosed()) {
-        await this.page.evaluate(({ slightlySecretId }: { slightlySecretId: string }) => {
-          if (typeof (window as any).screenAppMeetEnd === 'function') {
-            (window as any).screenAppMeetEnd(slightlySecretId);
-          }
-        }, { slightlySecretId: this.slightlySecretId }).catch(() => {});
+        await this.runWithTimeout(
+          this.page.evaluate(({ slightlySecretId }: { slightlySecretId: string }) => {
+            if (typeof (window as any).screenAppStopRecording === 'function') {
+              (window as any).screenAppStopRecording();
+              return;
+            }
+            const leaveBtn = document.querySelector('button[aria-label="Leave call"], button[aria-label="Anruf verlassen"]') as HTMLButtonElement | null;
+            if (leaveBtn) leaveBtn.click();
+            if (typeof (window as any).screenAppMeetEnd === 'function') {
+              (window as any).screenAppMeetEnd(slightlySecretId);
+            }
+          }, { slightlySecretId: this.slightlySecretId }),
+          2500
+        );
       }
+
       if (this.currentWaitingPromise) {
         this.currentWaitingPromise.resolveEarly();
+      }
+
+      // If page.evaluate stalled (frozen renderer), still force-close the page/context so the bot drops out of the call immediately.
+      if (this.page && !this.page.isClosed()) {
+        await new Promise((r) => setTimeout(r, 800));
+        if (this.page && !this.page.isClosed()) {
+          await this.closeBrowserSafely('explicit stop fallback');
+        }
       }
       return true;
     } catch (err) {
       this._logger.error('Error stopping bot:', err);
+      this.currentWaitingPromise?.resolveEarly();
+      await this.closeBrowserSafely('explicit stop error').catch(() => {});
       return false;
     }
   }
@@ -265,19 +345,7 @@ export class GoogleMeetBot extends MeetBotBase {
       // Guarantee chrome subprocess tree is reaped regardless of exit path.
       // No-op if a deeper code path already closed the browser.
       try {
-        const context = this.page?.context();
-        const browser = context?.browser();
-        if (isExternalBrowserContext(context)) {
-          await this.page?.close();
-          await context?.close();
-          this._logger.info('External browser page and context closed in join finally');
-        } else if (browser?.isConnected()) {
-          await browser.close();
-          this._logger.info('Browser closed in join finally');
-        } else if (context) {
-          await context.close();
-          this._logger.info('Persistent browser context closed in join finally');
-        }
+        await this.closeBrowserSafely('join finally');
       } catch (cleanupErr) {
         this._logger.warn('Browser cleanup in join finally failed (non-fatal)', { error: cleanupErr });
       } finally {
@@ -310,6 +378,26 @@ export class GoogleMeetBot extends MeetBotBase {
       if (sanitized && this.consoleErrors.length < 10) {
         this.consoleErrors.push(sanitized);
       }
+    });
+    this.page.on('response', async (res: any) => {
+      try {
+        const status = res.status();
+        if (status >= 400) {
+          const parsedUrl = new URL(res.url());
+          const entry = `HTTP ${status} ${parsedUrl.origin}${parsedUrl.pathname}`;
+          if (this.consoleErrors.length < 15 && !this.consoleErrors.includes(entry)) {
+            this.consoleErrors.push(entry);
+          }
+          if (status === 403 || status === 401 || status >= 500) {
+            let bodyHint = '';
+            if (parsedUrl.hostname.includes('meet.google.com') && parsedUrl.pathname.includes('/$rpc/')) {
+              const rawBody = await res.text().catch(() => '');
+              bodyHint = rawBody ? ` body=${this.sanitizeDiagnosticText(rawBody).slice(0, 180)}` : '';
+            }
+            this._logger.warn(`[MEET-HTTP-ERROR] ${entry}${bodyHint}`);
+          }
+        }
+      } catch {}
     });
 
     this._logger.info('Navigating to Google Meet URL...');
@@ -502,8 +590,9 @@ export class GoogleMeetBot extends MeetBotBase {
         } catch {}
 
         // Dismiss any initial modal/alert dialogs ("Camera not found", "Mic not found", "Dismiss", "Got it", "Not now")
+        // Never match Meet's "Close and return to all sign in options" guest panel button.
         try {
-          const dismissBtns = this.page.locator('button:has-text("Dismiss"), button:has-text("Got it"), button:has-text("Not now"), button[aria-label="Close"], [aria-label*="close" i]');
+          const dismissBtns = this.page.locator('button:has-text("Dismiss"), button:has-text("Got it"), button:has-text("Not now"), [role="dialog"] button[aria-label*="close" i], [role="alertdialog"] button[aria-label*="close" i]');
           const count = await dismissBtns.count();
           for (let i = 0; i < count; i++) {
             const btn = dismissBtns.nth(i);
@@ -519,42 +608,9 @@ export class GoogleMeetBot extends MeetBotBase {
         await this.ensureMediaDevicesDisabled();
 
         if (isNameInputNeeded) {
-          this._logger.info('Guest mode: Filling the input field with the name...', { displayName });
-
-          // Fill via DOM evaluation with synthetic events to ensure React / WebComponent state updates
-          const domFill = await this.page.evaluate((name: string) => {
-            const inputs = Array.from(document.querySelectorAll('input'));
-            const target = inputs.find(i => {
-              const label = (i.getAttribute('aria-label') || '').toLowerCase();
-              const ph = (i.getAttribute('placeholder') || '').toLowerCase();
-              const rect = i.getBoundingClientRect();
-              return (rect.width > 20 && rect.height > 10) && (label.includes('name') || ph.includes('name'));
-            }) || inputs.find(i => {
-              const rect = i.getBoundingClientRect();
-              return rect.width > 50 && rect.height > 20 && !i.disabled && i.type !== 'hidden';
-            });
-
-            if (target) {
-              target.focus();
-              target.value = name;
-              target.dispatchEvent(new Event('input', { bubbles: true }));
-              target.dispatchEvent(new Event('change', { bubbles: true }));
-              return { success: true, ariaLabel: target.getAttribute('aria-label'), value: target.value };
-            }
-            return { success: false };
-          }, displayName);
-          this._logger.info('DOM name fill result:', domFill);
-
-          // Also focus & type via Playwright to ensure character counters and key listeners fire
-          try {
-            const nameInput = this.page.locator('input[aria-label*="name" i], input[placeholder*="name" i], input[type="text"]').first();
-            if (await nameInput.isVisible({ timeout: 2000 }).catch(() => false)) {
-              await nameInput.click({ force: true }).catch(() => {});
-              await nameInput.fill(displayName).catch(() => {});
-            }
-          } catch {}
-
-          await this.page.waitForTimeout(1000);
+          this._logger.info('Guest mode: Typing display name naturally into guest input field...', { displayName });
+          await this.fillGuestNameInput(nameInputSelector, displayName);
+          await this.page.waitForTimeout(800);
         } else {
           this._logger.info('Authenticated session or direct pre-join: Name input not needed, proceeding directly to join button...', {
             joinRequestAttempt,
@@ -604,9 +660,9 @@ export class GoogleMeetBot extends MeetBotBase {
               return;
             }
 
-            // Dismiss any pre-join alert dialogs (such as "Microphone not found" or "Camera not found", "Not now")
+            // Dismiss any pre-join alert dialogs (never close the guest name panel itself)
             try {
-              const closeBtns = this.page.locator('button[aria-label="Close"], [aria-label*="close" i], button:has-text("Dismiss"), button:has-text("Not now")');
+              const closeBtns = this.page.locator('[role="dialog"] button[aria-label*="close" i], [role="alertdialog"] button[aria-label*="close" i], button:has-text("Dismiss"), button:has-text("Not now")');
               const count = await closeBtns.count();
               for (let i = 0; i < count; i++) {
                 const btn = closeBtns.nth(i);
@@ -623,10 +679,9 @@ export class GoogleMeetBot extends MeetBotBase {
                 this._logger.info('Clicking late-rendered "Continue as guest" button...');
                 await guestBtn.click({ force: true }).catch(() => {});
                 await this.page.waitForTimeout(1500);
-                // Fill guest name input that appears after "Continue as guest" so "Ask to join" / "Join now" becomes enabled
-                const guestNameEl = this.page.locator(nameInputSelector).first();
-                if (await guestNameEl.isVisible({ timeout: 2000 }).catch(() => false)) {
-                  await guestNameEl.fill(displayName).catch(() => {});
+                // Type guest name naturally so "Ask to join" / "Join now" becomes enabled
+                const filledAfterGuest = await this.fillGuestNameInput(nameInputSelector, displayName);
+                if (filledAfterGuest) {
                   await this.page.waitForTimeout(500);
                   this._logger.info('Filled guest display name after "Continue as guest": ' + displayName);
                 }
@@ -666,18 +721,15 @@ export class GoogleMeetBot extends MeetBotBase {
                 if (await btn.isVisible({ timeout: 1500 }).catch(() => false)) {
                   let isDisabled = await btn.isDisabled().catch(() => false);
                   if (isDisabled) {
-                    this._logger.info(`Button "${text}" is disabled. Ensuring guest name is filled...`);
-                    const guestNameEl = this.page.locator(nameInputSelector).first();
-                    if (await guestNameEl.isVisible({ timeout: 1500 }).catch(() => false)) {
-                      await guestNameEl.fill(displayName).catch(() => {});
-                      await this.page.waitForTimeout(500);
-                    }
+                    this._logger.info(`Button "${text}" is disabled. Ensuring guest name is typed...`);
+                    await this.fillGuestNameInput(nameInputSelector, displayName);
+                    await this.page.waitForTimeout(500);
                     isDisabled = await btn.isDisabled().catch(() => false);
                     if (isDisabled) {
                       continue;
                     }
                   }
-                  await btn.click({ force: true, timeout: 3000 });
+                  await btn.click({ timeout: 3000 }).catch(() => btn.click({ force: true, timeout: 3000 }));
                   buttonClicked = true;
                   this._logger.info(`Success clicked using Playwright getByRole "${text}" action...`, {
                     joinRequestAttempt,
@@ -771,10 +823,17 @@ export class GoogleMeetBot extends MeetBotBase {
           const finishWaiting = (admitted: boolean) => {
             if (waitingSettled) return;
             waitingSettled = true;
+            this.abortLobbyWait = null;
             clearInterval(waitInterval);
             clearTimeout(waitTimeout);
             resolveWaiting(admitted);
           };
+
+          this.abortLobbyWait = () => finishWaiting(false);
+          if (this.stopRequested) {
+            finishWaiting(false);
+            return;
+          }
 
           waitTimeout = setTimeout(() => {
             timedOutWaitingForAdmission = true;
@@ -1013,6 +1072,9 @@ export class GoogleMeetBot extends MeetBotBase {
       }
 
       if (!waitingAtLobbySuccess) {
+        if (this.stopRequested) {
+          throw new WaitingAtLobbyRetryError('Bot stopped by user while waiting for admission.', '', false, 0);
+        }
         if (terminalRejectionError) {
           throw terminalRejectionError;
         }
@@ -1080,17 +1142,7 @@ export class GoogleMeetBot extends MeetBotBase {
         this.latestDiagnostics = await this.collectSafeDiagnostics(userDataDir).catch(() => undefined);
       }
       this._logger.info('Closing the browser on error...', lobbyError);
-      const context = this.page.context();
-      if (isExternalBrowserContext(context)) {
-        await this.page.close();
-      } else {
-        const browser = context.browser();
-        if (browser?.isConnected()) {
-          await browser.close();
-        } else {
-          await context.close();
-        }
-      }
+      await this.closeBrowserSafely('lobby error');
 
       throw lobbyError;
     }
@@ -1249,19 +1301,199 @@ export class GoogleMeetBot extends MeetBotBase {
       await uploader.saveDataToTempFile(buffer);
     });
 
+    interface CaptionTurn {
+      speaker?: string;
+      text: string;
+      words: string[];
+    }
+    const CHROME_SPEAKER_RE = /^(?:groups|group|person|chat|more_vert|call_end)$/i;
+    const captionTurns: CaptionTurn[] = [];
+    const knownSpeakers = new Set<string>();
+    const seenFullTexts = new Set<string>();
+    const anchorTurnIndex = new Map<string, number>();
+    let captionFlushTimer: NodeJS.Timeout | null = null;
+    const flushCaptionsToDisk = () => {
+      try {
+        const fs = require('fs');
+        const pathMod = require('path');
+        const destDir = pathMod.resolve(process.cwd(), 'assets', 'recordings');
+        if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+        const capFile = pathMod.join(destDir, `${botId || 'latest'}_captions.txt`);
+        fs.writeFileSync(capFile, this.capturedCaptions.join('\n\n'), 'utf8');
+      } catch {}
+    };
+
+    const isCaptionChromeLine = (line: string) =>
+      /^(?:closed_caption|Live captions|language|English(?:\s*\([^)]*\))?|format_size|Font size|circle|Font colour|settings|Open caption settings|Live captions are on|summarize_auto_2|Summarise captions|close|Close|Loading\.{0,3}|groups|group|person|chat|more_vert|call_end|Returning to home screen(?:\s+in\s+\d+\s+seconds\.?)?)$/i.test(
+        line
+      ) ||
+      /\b(?:has joined|has left the meeting)\s*$/i.test(line) ||
+      /\band\s+\d+\s+others\s*$/i.test(line) ||
+      /\bsays this in chat:/i.test(line);
+
+    const normalizeCaptionWords = (s: string): string[] =>
+      s
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+
+    const indexTurn = (idx: number, turn: CaptionTurn) => {
+      if (turn.words.length >= 4) {
+        seenFullTexts.add(turn.words.join(' '));
+        anchorTurnIndex.set(turn.words.slice(0, 5).join(' '), idx);
+      }
+    };
+
+    const mergeCaptionTurn = (incoming: { speaker?: string; text: string }) => {
+      if (incoming.speaker && CHROME_SPEAKER_RE.test(incoming.speaker.trim())) return;
+      const cleanText = incoming.text.trim();
+      if (!cleanText || knownSpeakers.has(cleanText.toLowerCase())) return;
+      const currWords = normalizeCaptionWords(cleanText);
+      if (currWords.length === 0) return;
+
+      const fullKey = currWords.length >= 4 ? currWords.join(' ') : '';
+      if (fullKey && seenFullTexts.has(fullKey)) {
+        return;
+      }
+
+      const candidateIndices: number[] = [];
+      const windowStart = Math.max(0, captionTurns.length - 24);
+      for (let i = captionTurns.length - 1; i >= windowStart; i--) {
+        candidateIndices.push(i);
+      }
+      if (currWords.length >= 5) {
+        const anchoredIdx = anchorTurnIndex.get(currWords.slice(0, 5).join(' '));
+        if (anchoredIdx !== undefined && anchoredIdx < windowStart) {
+          candidateIndices.push(anchoredIdx);
+        }
+      }
+
+      for (const i of candidateIndices) {
+        const prev = captionTurns[i];
+        const sameSpeaker = (prev.speaker || '').toLowerCase() === (incoming.speaker || '').toLowerCase();
+        const prevWords = prev.words;
+        if (prevWords.length === 0) continue;
+
+        if (!sameSpeaker) {
+          if ((captionTurns.length - i <= 8 || i < windowStart) && currWords.length >= 10 && prevWords.length >= currWords.length) {
+            let crossMatch = 0;
+            while (crossMatch < currWords.length && prevWords[crossMatch] === currWords[crossMatch]) {
+              crossMatch++;
+            }
+            if (crossMatch >= Math.floor(currWords.length * 0.85)) {
+              if (fullKey) seenFullTexts.add(fullKey);
+              return;
+            }
+          }
+          continue;
+        }
+
+        // Shorter or identical snapshot already contained in this bubble
+        const isAdjacent = captionTurns.length - i <= 6;
+        if (
+          prevWords.length >= currWords.length &&
+          (currWords.length >= 2 || isAdjacent) &&
+          currWords.every((w, idx) => prevWords[idx] === w)
+        ) {
+          if (fullKey) seenFullTexts.add(fullKey);
+          return;
+        }
+
+        // Same utterance growing or revising punctuation/wording in place
+        let sharedPrefix = 0;
+        const minLen = Math.min(prevWords.length, currWords.length);
+        while (sharedPrefix < minLen && prevWords[sharedPrefix] === currWords[sharedPrefix]) {
+          sharedPrefix++;
+        }
+        const requiredPrefix = prevWords.length <= 2 ? 1 : Math.max(2, Math.floor(prevWords.length * 0.65));
+        if (sharedPrefix >= requiredPrefix && currWords.length >= prevWords.length - 1) {
+          prev.text = cleanText;
+          prev.words = currWords;
+          indexTurn(i, prev);
+          return;
+        }
+
+        // Sliding window where left words scrolled off screen: append only new suffix words
+        if (i >= windowStart) {
+          let wordOverlap = 0;
+          const maxK = Math.min(30, prevWords.length, currWords.length);
+          const firstCurr = currWords[0];
+          for (let k = maxK; k >= 3; k--) {
+            if (prevWords[prevWords.length - k] !== firstCurr) continue;
+            let matched = true;
+            for (let j = 1; j < k; j++) {
+              if (prevWords[prevWords.length - k + j] !== currWords[j]) {
+                matched = false;
+                break;
+              }
+            }
+            if (matched) {
+              wordOverlap = k;
+              break;
+            }
+          }
+          if (wordOverlap >= 3) {
+            const rawCurrWords = cleanText.split(/\s+/);
+            if (rawCurrWords.length > wordOverlap) {
+              prev.text = `${prev.text} ${rawCurrWords.slice(wordOverlap).join(' ')}`.trim();
+              prev.words = normalizeCaptionWords(prev.text);
+              indexTurn(i, prev);
+            }
+            return;
+          }
+        }
+      }
+
+      const newIdx = captionTurns.length;
+      const newTurn = { speaker: incoming.speaker, text: cleanText, words: currWords };
+      captionTurns.push(newTurn);
+      indexTurn(newIdx, newTurn);
+    };
+
     await this.page.exposeFunction('screenAppSendCaption', async (slightlySecretId: string, captionText: string) => {
       if (slightlySecretId !== this.slightlySecretId || !captionText) return;
-      const trimmed = captionText.trim();
-      if (!this.capturedCaptions.includes(trimmed)) {
-        this.capturedCaptions.push(trimmed);
-        try {
-          const fs = require('fs');
-          const path = require('path');
-          const destDir = path.resolve(process.cwd(), 'assets', 'recordings');
-          if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
-          const capFile = path.join(destDir, `${botId || 'latest'}_captions.txt`);
-          fs.writeFileSync(capFile, this.capturedCaptions.join('\n\n'), 'utf8');
-        } catch {}
+      const lines = captionText
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !isCaptionChromeLine(l));
+      if (lines.length === 0) return;
+
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const bracketMatch = line.match(/^\[([^\]]{1,50})\]\s+(.+)$/);
+        if (bracketMatch) {
+          const speaker = bracketMatch[1].trim();
+          knownSpeakers.add(speaker.toLowerCase());
+          mergeCaptionTurn({ speaker, text: bracketMatch[2].trim() });
+          continue;
+        }
+        const next = lines[i + 1];
+        const looksLikeSpeaker =
+          knownSpeakers.has(line.toLowerCase()) ||
+          (line.length <= 45 &&
+            !/[.!?]/.test(line) &&
+            Boolean(next) &&
+            !/^\s*\[/.test(line));
+        if (looksLikeSpeaker) {
+          knownSpeakers.add(line.toLowerCase());
+          if (next && !knownSpeakers.has(next.toLowerCase())) {
+            mergeCaptionTurn({ speaker: line, text: next });
+            i += 1;
+          }
+        } else {
+          mergeCaptionTurn({ speaker: captionTurns[captionTurns.length - 1]?.speaker, text: line });
+        }
+      }
+
+      this.capturedCaptions = captionTurns.map((t) => (t.speaker ? `[${t.speaker}] ${t.text}` : t.text));
+
+      if (!captionFlushTimer) {
+        captionFlushTimer = setTimeout(() => {
+          captionFlushTimer = null;
+          flushCaptionsToDisk();
+        }, 2000);
       }
     });
 
@@ -1321,25 +1553,37 @@ export class GoogleMeetBot extends MeetBotBase {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
 
+      let pulseStderr = '';
+      audioRecorderProcess?.stderr?.on('data', (chunk: Buffer) => {
+        if (pulseStderr.length < 1000) pulseStderr += chunk.toString();
+      });
       audioRecorderProcess?.on('error', (err: any) => {
         this._logger.warn('[PULSE-AUDIO] PulseAudio recording process error:', err);
       });
       audioRecorderProcess?.on('exit', (code: any) => {
-        this._logger.info(`[PULSE-AUDIO] PulseAudio recording process exited with code ${code}`);
+        if (code && code !== 0 && code !== 255) {
+          this._logger.error(`[PULSE-AUDIO] PulseAudio recording exited with code ${code}: ${pulseStderr.trim()}`);
+        } else {
+          this._logger.info(`[PULSE-AUDIO] PulseAudio recording process exited with code ${code}`);
+        }
       });
     } catch (recorderErr) {
       this._logger.warn('[PULSE-AUDIO] Failed to start PulseAudio background recorder:', recorderErr);
     }
 
     const stopAudioRecorder = async () => {
-      if (audioRecorderProcess && !audioRecorderProcess.killed) {
+      if (audioRecorderProcess && audioRecorderProcess.exitCode === null && audioRecorderProcess.signalCode === null) {
         this._logger.info('[PULSE-AUDIO] Stopping PulseAudio recording process...');
         try {
           audioRecorderProcess.kill('SIGINT');
         } catch {}
-        await new Promise((r) => setTimeout(r, 600));
-        if (!audioRecorderProcess.killed) {
+        await new Promise((r) => setTimeout(r, 800));
+        if (audioRecorderProcess.exitCode === null && audioRecorderProcess.signalCode === null) {
           try { audioRecorderProcess.kill('SIGTERM'); } catch {}
+          await new Promise((r) => setTimeout(r, 600));
+        }
+        if (audioRecorderProcess.exitCode === null && audioRecorderProcess.signalCode === null) {
+          try { audioRecorderProcess.kill('SIGKILL'); } catch {}
         }
       }
     };
@@ -1352,16 +1596,24 @@ export class GoogleMeetBot extends MeetBotBase {
         let inactivitySilenceDetectionTimeout: NodeJS.Timeout;
         let isOnValidGoogleMeetPageInterval: NodeJS.Timeout;
 
-        const sendChunkToServer = async (chunk: ArrayBuffer) => {
-          function arrayBufferToBase64(buffer: ArrayBuffer) {
-            let binary = '';
-            const bytes = new Uint8Array(buffer);
-            for (let i = 0; i < bytes.byteLength; i++) {
-              binary += String.fromCharCode(bytes[i]);
-            }
-            return btoa(binary);
-          }
-          const base64 = arrayBufferToBase64(chunk);
+        const sendChunkToServer = async (blob: Blob) => {
+          const base64 = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onloadend = () => {
+              const result = typeof reader.result === 'string' ? reader.result : '';
+              // Data URLs for "video/webm;codecs=vp8,opus" contain a comma inside the MIME type before ";base64,".
+              const base64Marker = ';base64,';
+              const markerIdx = result.indexOf(base64Marker);
+              if (markerIdx >= 0) {
+                resolve(result.slice(markerIdx + base64Marker.length));
+                return;
+              }
+              const lastComma = result.lastIndexOf(',');
+              resolve(lastComma >= 0 ? result.slice(lastComma + 1) : result);
+            };
+            reader.onerror = () => reject(reader.error || new Error('FileReader chunk failed'));
+            reader.readAsDataURL(blob);
+          });
           await (window as any).screenAppSendData(slightlySecretId, base64);
         };
 
@@ -1376,9 +1628,9 @@ export class GoogleMeetBot extends MeetBotBase {
           
           let stream: MediaStream;
           try {
-            // Primary: tab-targeted capture with standard audio enabled for Chrome CDP loopback
+            // Primary: tab-targeted capture capped at 15fps to avoid software encoder saturation on multi-hour calls
             stream = await (navigator.mediaDevices as any).getDisplayMedia({
-              video: { displaySurface: 'browser' },
+              video: { displaySurface: 'browser', frameRate: { ideal: 15, max: 15 } },
               audio: true,
               preferCurrentTab: true,
               selfBrowserSurface: 'include',
@@ -1388,7 +1640,7 @@ export class GoogleMeetBot extends MeetBotBase {
             console.warn('Primary tab capture failed, trying fallback options...', e1);
             try {
               stream = await (navigator.mediaDevices as any).getDisplayMedia({
-                video: { displaySurface: 'browser' },
+                video: { displaySurface: 'browser', frameRate: { ideal: 15, max: 15 } },
                 audio: {
                   autoGainControl: false,
                   echoCancellation: false,
@@ -1425,6 +1677,9 @@ export class GoogleMeetBot extends MeetBotBase {
             const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
             if (AudioContextClass) {
               const audioCtx = new AudioContextClass();
+              if (audioCtx.state === 'suspended') {
+                await audioCtx.resume().catch(() => {});
+              }
               const dest = audioCtx.createMediaStreamDestination();
 
               // Route existing stream audio into mixer destination if present
@@ -1486,27 +1741,34 @@ export class GoogleMeetBot extends MeetBotBase {
           let lastRealSpeechAt = Date.now();
           let sawParticipantLeftToast = false;
           try {
-            const knownCaptions = new Set<string>();
-            const captionObserver = new MutationObserver(() => {
+            let lastSentCaptionSnapshot = '';
+            let captionEmitTimer: number | null = null;
+            const scanCaptions = () => {
+              captionEmitTimer = null;
               try {
-                // Common Google Meet caption selectors
-                const captionNodes = document.querySelectorAll('[aria-live="polite"], .nM6dFd, div[jscontroller="D1tHje"]');
+                // Prefer Google Meet's dedicated caption container so join/chat aria-live toasts don't duplicate turns
+                const preferredNodes = document.querySelectorAll('div[aria-label="Captions"][aria-live="polite"], .nM6dFd, div[jscontroller="D1tHje"]');
+                const captionNodes = preferredNodes.length > 0 ? preferredNodes : document.querySelectorAll('[aria-live="polite"]');
                 captionNodes.forEach((node) => {
-                  const text = (node as HTMLElement).innerText || node.textContent || '';
-                  const trimmed = text.trim();
-                  if (trimmed.length > 2 && !knownCaptions.has(trimmed)) {
-                    knownCaptions.add(trimmed);
-                    if (/\bhas left the meeting\b/i.test(trimmed)) {
-                      sawParticipantLeftToast = true;
-                    } else if (!/^(language|English|format_size|Font size|circle|Font colour|settings|Open caption settings|Live captions are on)/i.test(trimmed) && !/\bhas joined\b/i.test(trimmed)) {
-                      lastRealSpeechAt = Date.now();
-                    }
-                    if ((window as any).screenAppSendCaption) {
-                      (window as any).screenAppSendCaption(slightlySecretId, trimmed);
-                    }
+                  const rawText = ((node as HTMLElement).innerText || node.textContent || '').trim();
+                  if (rawText.length <= 2 || rawText === lastSentCaptionSnapshot) return;
+                  if (/says this in chat:/i.test(rawText) && !rawText.includes('Live captions')) return;
+                  lastSentCaptionSnapshot = rawText;
+                  if (/\bhas left the meeting\b/i.test(rawText)) {
+                    sawParticipantLeftToast = true;
+                  } else if (!/^(language|English|format_size|Font size|circle|Font colour|settings|Open caption settings|Live captions are on)/i.test(rawText) && !/\bhas joined\b/i.test(rawText)) {
+                    lastRealSpeechAt = Date.now();
+                  }
+                  if ((window as any).screenAppSendCaption) {
+                    (window as any).screenAppSendCaption(slightlySecretId, rawText);
                   }
                 });
               } catch (e) {}
+            };
+            const captionObserver = new MutationObserver(() => {
+              if (captionEmitTimer === null) {
+                captionEmitTimer = window.setTimeout(scanCaptions, 400);
+              }
             });
 
             captionObserver.observe(document.body, {
@@ -1531,7 +1793,16 @@ export class GoogleMeetBot extends MeetBotBase {
           }
 
           console.log(`Media Recorder will use ${selectedMimeType} codecs...`);
-          const mediaRecorder = new MediaRecorder(stream, { mimeType: selectedMimeType });
+          let mediaRecorder: MediaRecorder;
+          try {
+            mediaRecorder = new MediaRecorder(stream, {
+              mimeType: selectedMimeType,
+              videoBitsPerSecond: 600_000,
+              audioBitsPerSecond: 96_000,
+            });
+          } catch {
+            mediaRecorder = new MediaRecorder(stream, { mimeType: selectedMimeType });
+          }
           console.log(`Media Recorder actual mime type: ${mediaRecorder.mimeType}`);
           let chunkUploadChain: Promise<void> = Promise.resolve();
           let isStoppingRecording = false;
@@ -1545,16 +1816,15 @@ export class GoogleMeetBot extends MeetBotBase {
             const chunk = event.data;
             chunkUploadChain = chunkUploadChain.then(async () => {
               try {
-                const arrayBuffer = await chunk.arrayBuffer();
-                await sendChunkToServer(arrayBuffer);
+                await sendChunkToServer(chunk);
               } catch (error) {
                 console.error('Error uploading chunk:', error);
               }
             });
           };
 
-          // Start recording with 2-second intervals
-          const chunkDuration = 2000;
+          // Start recording with 5-second intervals to reduce CDP IPC overhead on multi-hour meetings
+          const chunkDuration = 5000;
           mediaRecorder.start(chunkDuration);
           const recordingStartedAt = Date.now();
           const initialAloneGraceMs = activateInactivityDetectionAfterMinutes * 60 * 1000;
@@ -1605,10 +1875,18 @@ export class GoogleMeetBot extends MeetBotBase {
                 }
               }
 
+              // Leave Google Meet cleanly in UI before closing tab
+              try {
+                const leaveBtn = document.querySelector('button[aria-label="Leave call"], button[aria-label="Anruf verlassen"]') as HTMLButtonElement | null;
+                if (leaveBtn) leaveBtn.click();
+              } catch {}
+
               // Begin browser cleanup
               (window as any).screenAppMeetEnd(slightlySecretId, recordedDurationSeconds);
             }
           };
+
+          (window as any).screenAppStopRecording = stopTheRecording;
 
           let loneTest: NodeJS.Timeout;
           let detectionFailures = 0;
@@ -2082,27 +2360,19 @@ export class GoogleMeetBot extends MeetBotBase {
   
     this._logger.info('Waiting for recording duration', config.maxRecordingDuration, 'minutes...');
 
-    waitingPromise.promise.then(async () => {
-      const context = this.page.context();
-      // For an external CDP browser (the chrome-cdp sidecar), browser.close() only
-      // disconnects Playwright — it leaves the Meet tab open, so the bot stays in
-      // the call. Close the page (tab) instead, which leaves the meeting and keeps
-      // the shared sidecar Chrome alive for the next job.
-      if (isExternalBrowserContext(context)) {
-        this._logger.info('Closing the page (external CDP browser stays up)...');
-        await this.page.close();
-      } else {
-        this._logger.info('Closing the browser...');
-        await context.browser()?.close();
-      }
-
-      this._logger.info('Recording stopped and meeting left; finalizing upload next...', { eventId, botId, userId, teamId });
-    });
-
     try {
       await waitingPromise.promise;
     } finally {
+      if (captionFlushTimer) {
+        clearTimeout(captionFlushTimer);
+        captionFlushTimer = null;
+      }
+      if (this.capturedCaptions.length > 0) {
+        flushCaptionsToDisk();
+      }
       await stopAudioRecorder();
+      await this.closeBrowserSafely('recording finished');
+      this._logger.info('Recording stopped and meeting left; finalizing upload next...', { eventId, botId, userId, teamId });
     }
   }
 }
