@@ -6,6 +6,7 @@ import mainDebug from '../test/debug';
 import googleRouter from './google';
 import microsoftRouter from './microsoft';
 import zoomRouter from './zoom';
+import authSessionRouter from './authSession';
 import { globalJobStore } from '../lib/globalJobStore';
 import { RedisConsumerService } from '../connect/RedisConsumerService';
 import * as fs from 'fs';
@@ -138,6 +139,7 @@ app.get('/debug', async (req, res) => {
 app.use('/google', requireBotServiceAuth, googleRouter);
 app.use('/microsoft', requireBotServiceAuth, microsoftRouter);
 app.use('/zoom', requireBotServiceAuth, zoomRouter);
+app.use('/auth-session', requireBotServiceAuth, authSessionRouter);
 
 export const setGracefulShutdown = (val: number) =>
   gracefulShutdown = val;
