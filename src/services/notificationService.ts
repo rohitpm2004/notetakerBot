@@ -171,5 +171,38 @@ export function createMeetingFailedPayload(context: MeetingFailureContext, error
 }
 
 export async function notifyMeetingFailed(payload: MeetingFailedPayload, logger: Logger) {
-  await rpushToRedisList(payload, logger, config.notifyRedisFailureList, 'Meeting failed');
+  const failureWebhookUrl = config.notifyWebhookEnabled && config.controlPlanePublicUrl
+    ? `${config.controlPlanePublicUrl}/api/webhooks/bot/failure`
+    : undefined;
+
+  const sendFailureWebhook = async () => {
+    if (!failureWebhookUrl) return;
+    const body = JSON.stringify({
+      botId: payload.metadata?.botId || payload.recordingId,
+      eventId: payload.metadata?.eventId,
+      errorCode: payload.error?.type,
+      errorMessage: payload.error?.message,
+      error: payload.error?.message,
+      state: 'FAILED',
+      timestamp: payload.timestamp,
+    });
+    const signature = signPayload(body, config.notifyWebhookSecret);
+    try {
+      await axios.post(failureWebhookUrl, body, {
+        headers: {
+          'Content-Type': 'application/json',
+          ...(signature ? { 'X-Webhook-Signature': signature } : {}),
+        },
+        timeout: 10000,
+      });
+      logger.info('Meeting failure webhook delivered.');
+    } catch (err) {
+      logger.error('Failed to deliver meeting failure webhook', err as any);
+    }
+  };
+
+  await Promise.allSettled([
+    sendFailureWebhook(),
+    rpushToRedisList(payload, logger, config.notifyRedisFailureList, 'Meeting failed'),
+  ]);
 }
