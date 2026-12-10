@@ -171,8 +171,8 @@ export function createMeetingFailedPayload(context: MeetingFailureContext, error
 }
 
 export async function notifyMeetingFailed(payload: MeetingFailedPayload, logger: Logger) {
-  const failureWebhookUrl = config.notifyWebhookEnabled && config.controlPlanePublicUrl
-    ? `${config.controlPlanePublicUrl}/api/webhooks/bot/failure`
+  const failureWebhookUrl = config.notifyWebhookEnabled && config.controlPlaneUrl
+    ? `${config.controlPlaneUrl}/api/webhooks/bot/failure`
     : undefined;
 
   const sendFailureWebhook = async () => {
